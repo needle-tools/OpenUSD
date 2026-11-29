@@ -285,8 +285,24 @@ UsdImagingIndexProxy::InsertInstancer(
 void
 UsdImagingIndexProxy::Repopulate(SdfPath const& usdPath)
 { 
-    // Repopulation is deferred to enable batch processing in parallel.
-    _usdPathsToRepopulate.push_back(usdPath); 
+    // Restart at an ancestor that owns uninstanced traversal. In particular,
+    // a newly activated mesh under a SkelRoot needs that adapter to register
+    // its skeleton binding before the mesh adapter populates it.
+    for (SdfPath path = usdPath.GetParentPath();
+         !path.IsEmpty() && path != SdfPath::AbsoluteRootPath() &&
+             path.HasPrefix(_delegate->_rootPrimPath);
+         path = path.GetParentPath()) {
+        const UsdPrim ancestor = _delegate->_stage->GetPrimAtPath(path);
+        if (ancestor) {
+            const auto adapter = _delegate->_AdapterLookup(
+                ancestor, /*ignoreInstancing*/ true);
+            if (adapter && adapter->ShouldIgnoreNativeInstanceSubtrees()) {
+                _usdPathsToRepopulate.push_back(path);
+                return;
+            }
+        }
+    }
+    _usdPathsToRepopulate.push_back(usdPath);
 }
 
 void
