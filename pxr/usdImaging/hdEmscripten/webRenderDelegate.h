@@ -105,6 +105,7 @@ public:
     ////////////////////////////////////////////////////////////////////////////
 
     virtual void CommitResources(HdChangeTracker *tracker) override;
+    void EnqueueMeshUpdate(std::function<void()> update);
     void UpdateVolumeDependencies(HdRenderIndex* index);
 
 private:
@@ -118,6 +119,10 @@ private:
                                 const WebRenderDelegate &) = delete;
 
     emscripten::val _renderDelegateInterface;
+    std::mutex _volumeIdsMutex;
+    SdfPathVector _volumeIds;
+    std::mutex _meshUpdatesMutex;
+    std::vector<std::function<void()>> _meshUpdates;
     std::atomic<bool> _adaptiveSubdivision{false};
 };
 

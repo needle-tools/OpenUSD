@@ -35,7 +35,13 @@ TF_DEFINE_PRIVATE_TOKENS(
 
 TF_DEFINE_ENV_SETTING(USDSKELIMAGING_FORCE_CPU_COMPUTE, false,
                       "Use Hydra ExtCPU computations for skinning.");
-TF_DEFINE_ENV_SETTING(USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS, false,
+// The web render delegate consumes authored normals after deformation.
+#ifdef __EMSCRIPTEN__
+static constexpr bool _defaultSkinNormals = true;
+#else
+static constexpr bool _defaultSkinNormals = false;
+#endif
+TF_DEFINE_ENV_SETTING(USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS, _defaultSkinNormals,
                       "Enable skinning computations for authored normals.");
 
 ///////////////////////////////////////////////////////////////////////////////

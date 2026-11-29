@@ -34,6 +34,7 @@
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/mesh.h"
 #include "pxr/imaging/hd/points.h"
+#include "webExtComputation.h"
 #include "pxr/imaging/hd/volume.h"
 #include "pxr/imaging/hd/field.h"
 #include "pxr/imaging/hd/basisCurvesTopology.h"
@@ -289,7 +290,7 @@ public:
     Emscripten_Rprim(TfToken const& typeId,
                  SdfPath const& id,
                  emscripten::val *renderDelegateInterface,
-                 WebRenderDelegate const *renderDelegate)
+                 WebRenderDelegate *renderDelegate)
      : HdMesh(id)
      , _typeId(typeId)
      , _renderDelegateInterface(renderDelegateInterface)
@@ -318,7 +319,7 @@ public:
         std::string materialId;
     };
 
-    emscripten::val sectionsToJSArray(const std::vector<Section>& sections) {
+    static emscripten::val sectionsToJSArray(const std::vector<Section>& sections) {
         emscripten::val jsArray = emscripten::val::array();
         for (const auto& section : sections) {
             emscripten::val jsObj = emscripten::val::object();
@@ -347,7 +348,7 @@ public:
             if (!_patch) {
                 const std::string typeName = _typeId.GetString(), path = GetId().GetString();
                 runInMainThread([this, typeName, path]() {
-                    _rPrim.AssignFromMainThread(_renderDelegateInterface->call<val>(
+                    _rPrim->AssignFromMainThread(_renderDelegateInterface->call<val>(
                         "createRPrim", typeName, path));
                 });
                 _meshInitialized = true;
@@ -369,10 +370,10 @@ public:
             _reprGeomStyle = reprGeomStyle;
             _normalsValid = false;
             _adjacencyValid = false;
-            _rPrim.With([&](val& rPrim) {
+            _Publish([style = _GetJsReprStyle(_reprGeomStyle)](val& rPrim) {
                 if (_HasJsMethod(rPrim, "setHydraReprStyle")) {
                     rPrim.call<void>("setHydraReprStyle",
-                        _GetJsReprStyle(_reprGeomStyle));
+                        style);
                 }
             });
         }
@@ -381,11 +382,13 @@ public:
         _UpdateInstancer(delegate, dirtyBits);
         TfToken const renderTag = GetRenderTag();
         const bool visible = IsVisible() && renderTag != HdRenderTagTokens->hidden;
-        _rPrim.With([&](val& rPrim) {
-            rPrim.call<void>("setVisibilityState",
-                visible,
-                renderTag.GetString());
-        });
+        if (_lastRenderTag != renderTag || _lastVisibility != visible) {
+            _lastRenderTag = renderTag;
+            _lastVisibility = visible;
+            _Publish([visible, renderTag](val& rPrim) {
+                rPrim.call<void>("setVisibilityState", visible, renderTag.GetString());
+            });
+        }
 
         // Hidden collision meshes can be as large as the visible asset. Keep
         // their identity in the delegate, but defer geometry and primvar reads
@@ -403,7 +406,7 @@ public:
             HdChangeTracker::IsCullStyleDirty(*dirtyBits, id)) {
             const bool doubleSided = IsDoubleSided(delegate);
             const std::string cullStyle = _CullStyleToString(GetCullStyle(delegate));
-            _rPrim.With([&](val& rPrim) {
+            _Publish([doubleSided, cullStyle](val& rPrim) {
                 rPrim.call<void>("setCullStyle", doubleSided, cullStyle);
             });
         }
@@ -432,7 +435,7 @@ public:
 
             }
             else {
-                _rPrim.With([&](val& rPrim) {
+                _Publish([materialId](val& rPrim) {
                     rPrim.call<void>("setGeomSubsetMaterial", val::array());
                     rPrim.call<void>("setMaterial", materialId.GetAsString());
                 });
@@ -441,10 +444,29 @@ public:
 
         // Time-varying points can hold the same value across many samples.
         // Only a changed value invalidates geometry derived from the points.
+        HdExtComputationUtils::ValueStore computedValues;
+        if (*dirtyBits & (HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyComputationPrimvarDesc)) {
+            _computedDescriptors.clear();
+            for (int i = 0; i < HdInterpolationCount; ++i) {
+                const auto descriptors = delegate->GetExtComputationPrimvarDescriptors(
+                    id, static_cast<HdInterpolation>(i));
+                _computedDescriptors.insert(_computedDescriptors.end(),
+                                           descriptors.begin(), descriptors.end());
+            }
+        }
+        if (pointsDirty || topologyDirty || subdivTagsDirty || displayStyleDirty ||
+            HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id)) {
+            for (const auto& descriptor : _computedDescriptors) {
+                computedValues[descriptor.name] = WebExtComputation::Read(
+                    delegate, descriptor.sourceComputationId, descriptor.sourceComputationOutputName);
+            }
+        }
         bool pointsChanged = false;
         if (pointsDirty) {
-            VtValue value = delegate->Get(id, HdTokens->points);
-            const VtVec3fArray &points = value.Get<VtVec3fArray>();
+            const auto computed = computedValues.find(HdTokens->points);
+            VtValue value = computed != computedValues.end()
+                ? computed->second : delegate->Get(id, HdTokens->points);
+            const auto &points = value.GetWithDefault<VtVec3fArray>();
             pointsChanged = points != _points;
             if (pointsChanged) {
                 _points = points;
@@ -513,13 +535,13 @@ public:
         if (normalsDirty) {
             _normalsValid = false;
         }
-        if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
-            pointsChanged || displayTopologyDirty) {
+        if (displayTopologyDirty || (*dirtyBits & (HdChangeTracker::DirtyPrimvar |
+                HdChangeTracker::DirtyNormals | HdChangeTracker::DirtyWidths))) {
             // A new display topology (detail level, adaptive toggle, subdiv
             // tags) invalidates every refined primvar, not only dirty ones.
             _SyncPrimvars(delegate, displayTopologyDirty
                 ? (*dirtyBits | HdChangeTracker::DirtyPrimvar)
-                : *dirtyBits);
+                : *dirtyBits, _computedDescriptors, computedValues);
         }
 
         _smoothNormals = _UseSmoothNormals();
@@ -540,8 +562,8 @@ public:
             // Limit-surface normals from the same Bfr evaluation as points.
             _computedNormals = _adaptiveNormals;
             _normalsValid = true;
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updateOrderedNormals", val(typed_memory_view(3 * _computedNormals.size(), reinterpret_cast<float*>(_computedNormals.data()))));
+            _Publish([normals = _computedNormals](val& rPrim) {
+                rPrim.call<void>("updateOrderedNormals", val(typed_memory_view(3 * normals.size(), reinterpret_cast<const float*>(normals.cdata()))));
             });
         }
         else if (_smoothNormals && !_normalsValid) {
@@ -553,8 +575,8 @@ public:
                 &_adjacency, displayPoints.size(), displayPoints.cdata());
             _RepairDegenerateSmoothNormals();
             _normalsValid = true;
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updateNormals", val(typed_memory_view(3 * _computedNormals.size(), reinterpret_cast<float*>(_computedNormals.data()))));
+            _Publish([normals = _computedNormals](val& rPrim) {
+                rPrim.call<void>("updateNormals", val(typed_memory_view(3 * normals.size(), reinterpret_cast<const float*>(normals.cdata()))));
             });
         }
         else if (_ForceFlatNormals() && !_normalsValid) {
@@ -570,14 +592,21 @@ public:
         }
 
         if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
-            _transform = GfMatrix4f(delegate->GetTransform(id));
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("setTransform", val(typed_memory_view(16, reinterpret_cast<float*>(_transform.data()))));
-            });
+            const GfMatrix4f transform(delegate->GetTransform(id));
+            if (!_sentTransform || _transform != transform) {
+                _transform = transform;
+                _sentTransform = true;
+                _Publish([transform](val& rPrim) {
+                    rPrim.call<void>("setTransform", val(typed_memory_view(16, transform.GetArray())));
+                });
+            }
         }
 
-        if (HdChangeTracker::IsInstancerDirty(*dirtyBits, id) ||
-            HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
+        const bool instanced = !GetInstancerId().IsEmpty();
+        if ((instanced || _wasInstanced) &&
+            (HdChangeTracker::IsInstancerDirty(*dirtyBits, id) ||
+             HdChangeTracker::IsTransformDirty(*dirtyBits, id))) {
+            _wasInstanced = instanced;
             HdInstancer::_SyncInstancerAndParents(
                 delegate->GetRenderIndex(), GetInstancerId());
 
@@ -598,14 +627,14 @@ public:
                 }
             }
 
-            _rPrim.With([&](val& rPrim) {
+            _Publish([transforms = std::move(transforms), instanced](val& rPrim) {
                 rPrim.call<void>(
                     "setInstanceTransforms",
                     val(typed_memory_view(
                         16 * transforms.size(),
-                        reinterpret_cast<float*>(transforms.data()))),
+                        reinterpret_cast<const float*>(transforms.data()))),
                     static_cast<int>(transforms.size()),
-                    !GetInstancerId().IsEmpty());
+                    instanced);
             });
         }
 
@@ -670,8 +699,18 @@ private:
 
     TfToken _typeId;
     emscripten::val *_renderDelegateInterface;
-    WebRenderDelegate const *_renderDelegate;
-    MainThreadJsVal _rPrim;
+    WebRenderDelegate *_renderDelegate;
+    std::shared_ptr<MainThreadJsVal> _rPrim = std::make_shared<MainThreadJsVal>();
+
+    // All JS mesh writes retain their payload until the draw commits. A prim
+    // removed before commit releases its JS handle and discards pending writes.
+    void _Publish(std::function<void(val&)> write) {
+        std::weak_ptr<MainThreadJsVal> target(_rPrim);
+        _renderDelegate->EnqueueMeshUpdate([target, write = std::move(write)]() {
+            if (auto prim = target.lock()) prim->With(write);
+        });
+    }
+    HdExtComputationPrimvarDescriptorVector _computedDescriptors;
     bool _meshInitialized = false;
     std::unique_ptr<Emscripten_Stroke> _patch;
     HdMeshUtil *_meshUtil;
@@ -684,7 +723,11 @@ private:
     HdMeshTopology _displayTopology;
     std::vector<int> _displayFaceCoarseFaces;
     PxOsdTopologyRefinerSharedPtr _topologyRefiner;
-    GfMatrix4f _transform;
+    GfMatrix4f _transform{1.0f};
+    TfToken _lastRenderTag;
+    bool _lastVisibility = false;
+    bool _sentTransform = false;
+    bool _wasInstanced = false;
     VtVec3fArray _points;
     VtVec3fArray _displayPoints;
     Hd_VertexAdjacency _adjacency;
@@ -1242,12 +1285,12 @@ private:
             orderedNormals[3 * i + 2] = normal;
         }
 
-        _rPrim.With([&](val& rPrim) {
+        _Publish([orderedNormals](val& rPrim) {
             rPrim.call<void>(
                 "updateOrderedNormals",
                 val(typed_memory_view(
                     3 * orderedNormals.size(),
-                    reinterpret_cast<float*>(orderedNormals.data()))));
+                    reinterpret_cast<const float*>(orderedNormals.cdata()))));
         });
     }
 
@@ -1430,30 +1473,29 @@ private:
         }
         const VtVec3fArray &displayPoints = _GetDisplayPoints();
 
-        _rPrim.With([&](val& rPrim) {
+        _Publish([displayPoints, displayTopologyDirty, indices = _triangulatedIndices, params = _trianglePrimitiveParams, id = GetId()](val& rPrim) {
             _HdEmscriptenScopedTimer publishTimer(
                 std::string("_UpdateDisplayGeometry publish JS ") +
-                GetId().GetString());
+                id.GetString());
             const val points(typed_memory_view(
                 3 * displayPoints.size(),
-                reinterpret_cast<float*>(
-                    const_cast<GfVec3f*>(displayPoints.cdata()))));
+                reinterpret_cast<const float*>(displayPoints.cdata())));
             const bool updateGeometry = _HasJsMethod(rPrim, "updateGeometry");
             if (updateGeometry && !displayTopologyDirty) {
                 rPrim.call<void>("updateGeometry", points);
                 return;
             }
-            const val indices(typed_memory_view(
-                3 * _triangulatedIndices.size(),
-                reinterpret_cast<int32_t*>(_triangulatedIndices.data())));
+            const val jsIndices(typed_memory_view(
+                3 * indices.size(),
+                reinterpret_cast<const int32_t*>(indices.cdata())));
             // Keep authored face identity through triangulation/refinement.
             const val coarseFaceParams(typed_memory_view(
-                _trianglePrimitiveParams.size(), _trianglePrimitiveParams.data()));
+                params.size(), params.cdata()));
             if (updateGeometry) {
-                rPrim.call<void>("updateGeometry", points, indices, coarseFaceParams);
+                rPrim.call<void>("updateGeometry", points, jsIndices, coarseFaceParams);
             } else {
                 rPrim.call<void>("updatePoints", points);
-                rPrim.call<void>("updateIndices", indices, coarseFaceParams);
+                rPrim.call<void>("updateIndices", jsIndices, coarseFaceParams);
             }
         });
         return displayTopologyDirty;
@@ -1479,7 +1521,7 @@ private:
         // A mesh binding supplies faces without a subset binding; it must not
         // suppress the more specific materialBind subsets.
         if (coarseFaceMaterials.empty()) {
-            _rPrim.With([&](val& rPrim) {
+            _Publish([materialId](val& rPrim) {
                 rPrim.call<void>("setGeomSubsetMaterial", val::array());
                 rPrim.call<void>("setMaterial", materialId.GetAsString());
             });
@@ -1522,7 +1564,7 @@ private:
         }
         flushSection();
 
-        _rPrim.With([&](val& rPrim) {
+        _Publish([sections = std::move(sections)](val& rPrim) {
             rPrim.call<void>(
                 "setGeomSubsetMaterial",
                 sectionsToJSArray(sections));
@@ -1779,15 +1821,15 @@ private:
             _GetRefinedPrimvarValue(value, interpolation, fvarIndices);
         if (refinedValue.CanCast<VtFloatArray>()) {
             VtFloatArray primvarData = refinedValue.Get<VtFloatArray>();
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<float*>(primvarData.data()))), 1, ip);
+            _Publish([name, ip, primvarData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 1, ip);
             });
             return true;
         }
         if (refinedValue.CanCast<VtIntArray>()) {
             VtIntArray primvarData = refinedValue.Get<VtIntArray>();
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<int32_t*>(primvarData.data()))), 1, ip);
+            _Publish([name, ip, primvarData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<const int32_t*>(primvarData.cdata()))), 1, ip);
             });
             return true;
         }
@@ -1797,29 +1839,29 @@ private:
             for (size_t i = 0; i < primvarData.size(); ++i) {
                 intData[i] = primvarData[i] ? 1 : 0;
             }
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(intData.size(), reinterpret_cast<int32_t*>(intData.data()))), 1, ip);
+            _Publish([name, ip, intData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(intData.size(), reinterpret_cast<const int32_t*>(intData.cdata()))), 1, ip);
             });
             return true;
         }
         if (refinedValue.CanCast<VtVec2fArray>()) {
             VtVec2fArray primvarData = refinedValue.Get<VtVec2fArray>();
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(2 * primvarData.size(), reinterpret_cast<float*>(primvarData.data()))), 2, ip);
+            _Publish([name, ip, primvarData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(2 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 2, ip);
             });
             return true;
         }
         if (refinedValue.CanCast<VtVec3fArray>()) {
             VtVec3fArray primvarData = refinedValue.Get<VtVec3fArray>();
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(3 * primvarData.size(), reinterpret_cast<float*>(primvarData.data()))), 3, ip);
+            _Publish([name, ip, primvarData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(3 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 3, ip);
             });
             return true;
         }
         if (refinedValue.CanCast<VtVec4fArray>()) {
             VtVec4fArray primvarData = refinedValue.Get<VtVec4fArray>();
-            _rPrim.With([&](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(4 * primvarData.size(), reinterpret_cast<float*>(primvarData.data()))), 4, ip);
+            _Publish([name, ip, primvarData](val& rPrim) {
+                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(4 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 4, ip);
             });
             return true;
         }
@@ -1827,7 +1869,9 @@ private:
     }
 
     void _SyncPrimvars(HdSceneDelegate *delegate,
-                       HdDirtyBits      dirtyBits)
+                       HdDirtyBits dirtyBits,
+                       HdExtComputationPrimvarDescriptorVector const &computedDescriptors,
+                       HdExtComputationUtils::ValueStore const &computedValues)
     {
         _HdEmscriptenScopedTimer timer(
             std::string("_SyncPrimvars ") + GetId().GetString());
@@ -1840,6 +1884,15 @@ private:
             HdInterpolation ip = static_cast<HdInterpolation>(interpolation);
             HdPrimvarDescriptorVector primvars = GetPrimvarDescriptors(delegate, ip);
 
+            for (const auto &descriptor : computedDescriptors) {
+                if (descriptor.interpolation == ip && descriptor.name != HdTokens->points) {
+                    // A computed output supersedes an authored source of the same name.
+                    auto existing = std::find_if(primvars.begin(), primvars.end(),
+                        [&](HdPrimvarDescriptor const &pv) { return pv.name == descriptor.name; });
+                    if (existing == primvars.end()) primvars.push_back(descriptor);
+                    else *existing = descriptor;
+                }
+            }
             size_t numPrimVars = primvars.size();
             for (size_t primVarNum = 0;
                         primVarNum < numPrimVars;
@@ -1865,8 +1918,13 @@ private:
                         GetId().GetString() + " " +
                         primvar.name.GetString() + " " +
                         InterpolationStrings.at(ip));
-                    VtValue value = GetPrimvar(delegate, primvar.name);
+                    const auto computed = computedValues.find(primvar.name);
+                    VtValue value = computed != computedValues.end()
+                        ? computed->second : GetPrimvar(delegate, primvar.name);
 
+                    if (primvar.name == HdTokens->normals && value.GetArraySize() == 0) {
+                        continue;  // Derive normals from the deformed surface.
+                    }
                     switch(ip) {
                         case HdInterpolationFaceVarying: {
                             VtIntArray fvarIndices;
@@ -2735,6 +2793,7 @@ const TfTokenVector WebRenderDelegate::SUPPORTED_RPRIM_TYPES =
 
 const TfTokenVector WebRenderDelegate::SUPPORTED_SPRIM_TYPES =
 {
+    HdPrimTypeTokens->extComputation,
     HdPrimTypeTokens->camera,
     HdPrimTypeTokens->material,
     HdPrimTypeTokens->domeLight,
@@ -2835,8 +2894,8 @@ WebRenderDelegate::UpdateVolumeDependencies(HdRenderIndex* index)
 {
     // Bprim invalidation is propagated before SyncAll. Marking rprims from
     // field Sync would mutate the scene index while it is being synchronized.
-    for (auto const& id : index->GetRprimIds()) {
-        if (!dynamic_cast<const Emscripten_Volume*>(index->GetRprim(id))) continue;
+    std::lock_guard<std::mutex> lock(_volumeIdsMutex);
+    for (auto const& id : _volumeIds) {
         auto* delegate = index->GetSceneDelegateForRprim(id);
         if (!delegate) continue;
         for (auto const& field : delegate->GetVolumeFieldDescriptors(id)) {
@@ -2854,7 +2913,12 @@ HdRprim *
 WebRenderDelegate::CreateRprim(TfToken const& typeId,
                                     SdfPath const& rprimId)
 {
-    if (typeId == HdPrimTypeTokens->volume) return new Emscripten_Volume(rprimId, &_renderDelegateInterface);
+    if (typeId == HdPrimTypeTokens->volume) {
+        auto* volume = new Emscripten_Volume(rprimId, &_renderDelegateInterface);
+        std::lock_guard<std::mutex> lock(_volumeIdsMutex);
+        _volumeIds.push_back(rprimId);
+        return volume;
+    }
     if (typeId == HdPrimTypeTokens->points || typeId == HdPrimTypeTokens->basisCurves) {
         return new Emscripten_Stroke(typeId, rprimId, &_renderDelegateInterface);
     }
@@ -2869,6 +2933,10 @@ WebRenderDelegate::CreateRprim(TfToken const& typeId,
 void
 WebRenderDelegate::DestroyRprim(HdRprim *rPrim)
 {
+    if (dynamic_cast<Emscripten_Volume*>(rPrim)) {
+        std::lock_guard<std::mutex> lock(_volumeIdsMutex);
+        _volumeIds.erase(std::remove(_volumeIds.begin(), _volumeIds.end(), rPrim->GetId()), _volumeIds.end());
+    }
     const std::string path = rPrim->GetId().GetAsString();
     runInMainThread([this, path]() {
         if (_HasJsMethod(_renderDelegateInterface, "destroyRPrim")) {
@@ -2882,6 +2950,9 @@ HdSprim *
 WebRenderDelegate::CreateSprim(TfToken const& typeId,
     SdfPath const& sprimId)
 {
+    if (typeId == HdPrimTypeTokens->extComputation) {
+        return new WebExtComputation(sprimId);
+    }
     if (typeId == HdPrimTypeTokens->camera) {
         return new Emscripten_Camera(sprimId, &_renderDelegateInterface);
     } else if (typeId == HdPrimTypeTokens->material) {
@@ -2905,6 +2976,9 @@ WebRenderDelegate::CreateSprim(TfToken const& typeId,
 HdSprim *
 WebRenderDelegate::CreateFallbackSprim(TfToken const& typeId)
 {
+    if (typeId == HdPrimTypeTokens->extComputation) {
+        return new WebExtComputation(SdfPath::EmptyPath());
+    }
     if (typeId == HdPrimTypeTokens->camera) {
         return new Emscripten_Camera(SdfPath::EmptyPath(), &_renderDelegateInterface);
     } else if (typeId == HdPrimTypeTokens->material) {
@@ -2964,9 +3038,23 @@ WebRenderDelegate::DestroyBprim(HdBprim *bPrim)
 }
 
 void
+WebRenderDelegate::EnqueueMeshUpdate(std::function<void()> update)
+{
+    if (emscripten_is_main_runtime_thread()) { update(); return; }
+    std::lock_guard<std::mutex> lock(_meshUpdatesMutex);
+    _meshUpdates.push_back(std::move(update));
+}
+
+void
 WebRenderDelegate::CommitResources(HdChangeTracker *tracker)
 {
-    runInMainThread([this]() {
+    std::vector<std::function<void()>> updates;
+    {
+        std::lock_guard<std::mutex> lock(_meshUpdatesMutex);
+        updates.swap(_meshUpdates);
+    }
+    runInMainThread([this, &updates]() {
+        for (auto& update : updates) update();
         _renderDelegateInterface.call<void>("CommitResources");
     });
 }

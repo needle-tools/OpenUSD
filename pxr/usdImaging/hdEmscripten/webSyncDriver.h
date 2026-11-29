@@ -28,7 +28,6 @@
 #include "webStageExport.h"
 #include "pxr/imaging/hd/unitTestNullRenderPass.h"
 #include <emscripten/bind.h>
-#include "pxr/usd/usdSkel/bakeSkinning.h"
 #include "pxr/usd/usdGeom/metrics.h"
 #include "pxr/usd/usdGeom/tokens.h"
 
@@ -671,7 +670,6 @@ private:
             return;
         }
 
-        UsdSkelBakeSkinning(_stage->Traverse());
         _delegate->Populate(_stage->GetPseudoRoot());
 
         _geometryPass = HdRenderPassSharedPtr(
