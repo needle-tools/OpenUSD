@@ -147,7 +147,11 @@ UsdImagingPrimAdapter::ShouldCullSubtree(UsdPrim const& prim)
     }
     // Skip population of non-imageable prims during population traversal
     // (although they can still be populated by reference).
-    return (!prim.IsA<UsdGeomImageable>() && !prim.GetTypeName().IsEmpty());
+    // Rig spaces can contain imageable children. Resolve the optional
+    // schema by identifier so usdImaging does not depend on execIr.
+    static const TfToken irXformable("IrXformable");
+    return !prim.GetTypeName().IsEmpty() && !prim.IsA<UsdGeomImageable>() &&
+           !prim.IsA(irXformable);
 }
 
 /*virtual*/
