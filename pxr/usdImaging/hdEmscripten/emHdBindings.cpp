@@ -107,9 +107,33 @@ std::string PointInstanceId(pxr::UsdStageRefPtr const& stage,
 }
 
 #include "generated/emHdCoreBindings.inc"
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+#include "webExecBindings.h"
+#endif
 
 EMSCRIPTEN_BINDINGS(test_usd_imaging_emscripten) {
   pxr::hdEmscriptenGenerated::RegisterUsdCoreBindings();
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+  using namespace pxr::hdEmscriptenExec;
+  function("GetExecBuiltinComputations", optional_override([]() {
+    val builtins = val::object();
+    builtins.set("computeTime", pxr::ExecBuiltinComputations->computeTime.GetString());
+    builtins.set("computeValue", pxr::ExecBuiltinComputations->computeValue.GetString());
+    builtins.set("computeResolvedValue", pxr::ExecBuiltinComputations->computeResolvedValue.GetString());
+    builtins.set("computePath", pxr::ExecBuiltinComputations->computePath.GetString());
+    return builtins;
+  }));
+  class_<System>("ExecUsdSystem")
+    .constructor<pxr::UsdStage&>()
+    .function("ChangeTime", &System::ChangeTime)
+    .function("BuildRequest", &System::BuildRequest);
+  class_<Request>("ExecUsdRequest")
+    .smart_ptr<std::shared_ptr<Request>>("ExecUsdRequestPtr")
+    .function("IsValid", &Request::IsValid)
+    .function("Prepare", &Request::Prepare, async())
+    .function("Compute", &Request::Compute, async())
+    .function("ComputeWithOverrides", &Request::ComputeWithOverrides, async());
+#endif
   function("GetBuildInfoJson", optional_override([]() {
     return std::string(kHdEmscriptenOpenUsdBuildInfoJson);
   }));

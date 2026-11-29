@@ -79,6 +79,11 @@ if(OPENSUBDIV_FOUND OR OPENSUBDIV_OSDCPU_LIBRARY OR OpenSubdiv_DIR)
 else()
     set(HD_EMSCRIPTEN_ENABLE_OPENSUBDIV "false")
 endif()
+if(PXR_BUILD_EXEC)
+    set(HD_EMSCRIPTEN_ENABLE_OPENEXEC "true")
+else()
+    set(HD_EMSCRIPTEN_ENABLE_OPENEXEC "false")
+endif()
 if(PXR_HD_EMSCRIPTEN_GLTF_PLUGIN_PREFIX)
     set(HD_EMSCRIPTEN_ENABLE_GLTF "true")
 else()
@@ -186,6 +191,12 @@ add_resources(usdPhysics)
 add_resources(sdr)
 add_resources(httpResolver)
 add_resources(usdDraco)
+if(PXR_BUILD_EXEC)
+    set(HD_EMSCRIPTEN_EXEC_LIBS esf esfUsd exec execUsd execGeom execIr)
+    foreach(exec_lib IN LISTS HD_EMSCRIPTEN_EXEC_LIBS)
+        add_resources(${exec_lib})
+    endforeach()
+endif()
 if(PXR_ENABLE_MATERIALX_SUPPORT)
     add_resources(usdMtlx)
     add_resources(hdMtlx)
@@ -282,6 +293,10 @@ add_executable(${BINDINGS_NAME}
     webRenderDelegate.cpp
 )
 
+if(PXR_BUILD_EXEC)
+    target_compile_definitions(${BINDINGS_NAME} PRIVATE HD_EMSCRIPTEN_HAS_EXEC)
+endif()
+
 target_include_directories(${BINDINGS_NAME}
     PRIVATE
         "${PROJECT_BINARY_DIR}/include"
@@ -296,6 +311,7 @@ _pxr_target_link_libraries(${BINDINGS_NAME}
     usdShaders
     pxOsd
     httpResolver
+    ${HD_EMSCRIPTEN_EXEC_LIBS}
     ${HD_EMSCRIPTEN_MATERIALX_LIBS}
     ${HD_EMSCRIPTEN_NATIVE_PLUGIN_LIBS}
     ${HD_EMSCRIPTEN_GLTF_PLUGIN_LIBS}

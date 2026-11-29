@@ -15,6 +15,9 @@
 #include "pxr/imaging/hd/renderIndex.h"
 #include "pxr/imaging/hd/renderDelegate.h"
 #include "pxr/imaging/hd/tokens.h"
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+#include "webExecImaging.h"
+#endif
 #include "webMdlMaterial.h"
 #include "webAdobeMaterial.h"
 #include <algorithm>
@@ -46,6 +49,12 @@ public:
     void ApplyPendingUpdates() {
         UsdImagingDelegate::ApplyPendingUpdates();
         const bool timeChanged = _timeDirty.exchange(false);
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+        const bool rebuild = _execTopologyDirty.exchange(false);
+        const bool edited = _execValuesDirty.exchange(false);
+        if (rebuild || edited || timeChanged)
+            _exec.Update(_stage, *this, rebuild);
+#endif
         const bool materialsChanged = _materialsDirty.exchange(false);
         std::lock_guard<std::mutex> lock(_mutex);
         auto& tracker = GetRenderIndex().GetChangeTracker();
@@ -68,6 +77,17 @@ public:
         }
         _changedPaths.clear();
     }
+
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+    VtValue GetLightParamValue(SdfPath const& id, TfToken const& key) override {
+        const auto computed = _exec.GetLightInput(_stage, ConvertIndexPathToCachePath(id), key);
+        if (!computed.IsEmpty()) {
+            if (key == HdLightTokens->intensity && !GetVisible(id)) return VtValue(0.0f);
+            return computed;
+        }
+        return UsdImagingDelegate::GetLightParamValue(id, key);
+    }
+#endif
 
     VtValue GetMaterialResource(SdfPath const& id) override {
         VtValue resource = _GetMaterialResource(id);
@@ -219,6 +239,10 @@ private:
     struct NurbsSource { SdfPath path; bool varying; };
     UsdStageRefPtr _stage;
     TfNotice::Key _notice;
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+    WebExecImaging _exec;
+    std::atomic<bool> _execTopologyDirty{true}, _execValuesDirty{false};
+#endif
     std::mutex _mutex;
     std::map<SdfPath, bool> _materials;
     std::map<SdfPath, NurbsSource> _nurbs;
@@ -233,6 +257,20 @@ private:
     void _OnObjectsChanged(UsdNotice::ObjectsChanged const& notice,
                            UsdStageWeakPtr const&) {
         std::lock_guard<std::mutex> lock(_mutex);
+#ifdef HD_EMSCRIPTEN_HAS_EXEC
+        _execValuesDirty.store(true);
+        if (!notice.GetResyncedPaths().empty()) _execTopologyDirty.store(true);
+        for (const auto& path : notice.GetChangedInfoOnlyPaths()) {
+            if (!path.IsPropertyPath()) continue;
+            if (path.GetNameToken() == UsdGeomTokens->xformOpOrder)
+                _execTopologyDirty.store(true);
+            else {
+                const auto fields = notice.GetChangedFields(path);
+                if (std::find(fields.begin(), fields.end(), SdfFieldKeys->ConnectionPaths) != fields.end())
+                    _execTopologyDirty.store(true);
+            }
+        }
+#endif
         for (auto const& path : notice.GetResyncedPaths()) {
             _changedPaths.insert(path.GetPrimPath());
             _materialsDirty.store(true);

@@ -13,6 +13,7 @@
     "asyncRuntime": "@PXR_EMSCRIPTEN_RUNTIME@"
   },
   "modules": {
+    "openExec": @HD_EMSCRIPTEN_ENABLE_OPENEXEC@,
     "usdImaging": @HD_EMSCRIPTEN_BUILD_USD_IMAGING@,
     "hydraBridge": @HD_EMSCRIPTEN_BUILD_HD_EMSCRIPTEN@,
     "materialX": @HD_EMSCRIPTEN_ENABLE_MATERIALX@,
