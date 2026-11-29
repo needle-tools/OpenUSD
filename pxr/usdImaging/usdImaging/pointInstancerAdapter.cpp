@@ -1486,6 +1486,9 @@ UsdImagingPointInstancerAdapter::GetScenePrimPath(
         return SdfPath();
     }
     VtIntArray const & indices = indicesValue.UncheckedGet<VtIntArray>();
+    if (indices.empty() || instanceIndex < 0) {
+        return SdfPath();
+    }
 
     // instanceIndex = parentIndex * indices.size() + i.
     int parentIndex = instanceIndex / indices.size();
