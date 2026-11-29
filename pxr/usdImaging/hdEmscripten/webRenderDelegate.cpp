@@ -2311,7 +2311,13 @@ public:
       }
 
       const VtValue resource = sceneDelegate->GetMaterialResource(GetId());
-      if (!resource.IsHolding<HdMaterialNetworkMap>()) {
+      if (!resource.IsHolding<HdMaterialNetworkMap>() ||
+          resource.UncheckedGet<HdMaterialNetworkMap>().map.empty()) {
+          _limitSurfaceMaterialState.erase(GetId());
+          _sPrim.With([](val& sPrim) {
+              if (_HasJsMethod(sPrim, "clearMaterial"))
+                  sPrim.call<void>("clearMaterial");
+          });
           *dirtyBits = HdMaterial::Clean;
           return;
       }
@@ -2424,7 +2430,8 @@ private:
             if (nodeIt == hdNetwork.nodes.end()) {
                 continue;
             }
-            if (nodeIt->second.nodeTypeId == TfToken("UsdPreviewSurface")) {
+            if (nodeIt->second.nodeTypeId == TfToken("UsdPreviewSurface") ||
+                nodeIt->second.nodeTypeId == TfToken("AdobeStandardMaterial_4_0")) {
                 continue;
             }
             if (!librariesLoaded) {

@@ -14,6 +14,7 @@
 #include "pxr/imaging/hd/renderDelegate.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "webMdlMaterial.h"
+#include "webAdobeMaterial.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -81,6 +82,27 @@ public:
         const UsdShadeMaterial material(_stage->GetPrimAtPath(path));
         if (!material) return UsdImagingDelegate::GetMaterialResource(id);
         auto contexts = GetRenderIndex().GetRenderDelegate()->GetMaterialRenderContexts();
+        // Universal Preview Surface projects transmission to opacity. Imported
+        // Adobe materials retain the physical transmission and volume inputs.
+        const auto adobe = material.ComputeSurfaceSource(TfTokenVector{TfToken("adobe")});
+        if (adobe) {
+            const auto transmission = adobe.GetInput(TfToken("translucency"));
+            float amount = 0.0f;
+            SdfPathVector connections;
+            if (transmission) {
+                transmission.Get(&amount, GetTime());
+                transmission.GetAttr().GetConnections(&connections);
+            }
+            if (amount > 0.0f || !connections.empty()) {
+                _TrackMaterial(id, adobe);
+                ArResolverContextBinder binder(_stage->GetPathResolverContext());
+                auto network = HdEmscriptenGetAdobeNetwork(adobe, GetTime());
+                if (!network.map.empty()) {
+                    network.config = HdEmscriptenGetMaterialConfig(material);
+                    return VtValue(network);
+                }
+            }
+        }
         const auto selected = material.ComputeSurfaceSource(contexts);
         const auto preview = HdEmscriptenGetPreferredPreviewSurface(material, contexts);
         const auto mdl = HdEmscriptenGetMdlMaterial(_stage, path, GetTime(), contexts);
