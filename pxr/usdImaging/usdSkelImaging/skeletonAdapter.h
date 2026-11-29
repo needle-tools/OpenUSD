@@ -526,6 +526,7 @@ private:
         SdfPath skelPath, skelRootPath;
         bool hasJointInfluences = false;
         TfToken normalsInterpolation;
+        bool HasNormalsComputation() const;
     };
 
     const _SkinnedPrimData* _GetSkinnedPrimData(const SdfPath& cachePath) const;

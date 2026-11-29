@@ -391,7 +391,7 @@ _InvokeSkinningComputationNormals(
     const int numInfluencesPerComponent =
         numInfluencesPerComponentValue.UncheckedGet<int>();
 
-    if (numInfluencesPerComponent <= 0) {
+    if (numInfluencesPerComponent <= 0 || skinnedNormals.empty()) {
         ctx->SetOutputValue(
             UsdSkelImagingExtComputationOutputNameTokens->skinnedNormals,
             VtValue(skinnedNormals));

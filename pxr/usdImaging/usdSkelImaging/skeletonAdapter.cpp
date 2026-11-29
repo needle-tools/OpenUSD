@@ -172,6 +172,10 @@ UsdSkelImagingSkeletonAdapter::Populate(
 
             SdfPath skinnedPrimPath = ResolveCachePath(
                 skinnedPrim.GetPath(), instancerContext);
+            // A cached binding may outlive the target rprim during resync.
+            if (!index->IsPopulated(skinnedPrimPath)) {
+                continue;
+            }
 
             const _SkinnedPrimData primData(skelPath, skelData->skelQuery,
                     query, skelRootPath, this);
@@ -183,7 +187,7 @@ UsdSkelImagingSkeletonAdapter::Populate(
             std::vector<_ComputationType> computationTypes = {
                 _ComputationType::Points
             };
-            if (_IsEnabledNormalsComputations()) {
+            if (primData.HasNormalsComputation()) {
                 computationTypes.push_back(_ComputationType::Normals);
             }
 
@@ -228,14 +232,6 @@ UsdSkelImagingSkeletonAdapter::Populate(
                     skinnedPrim,
                     shared_from_this());
 
-                // Constant or uniform normals skinning is not supported.
-                if (primData.normalsInterpolation == UsdGeomTokens->constant ||
-                    primData.normalsInterpolation == UsdGeomTokens->uniform) {
-                    TF_WARN("Skinned prim %s has constant or uniform normals"
-                            "interpolation. Skipping skinning computations.",
-                            skinnedPrimPath.GetText());
-                    break;
-                }
             }
         }
     } else {
@@ -398,6 +394,11 @@ UsdSkelImagingSkeletonAdapter::ProcessPropertyChange(
         // Since The SkeletonAdapter hijacks skinned prims (see SkelRootAdapter),
         // make sure to delegate to the actual adapter registered for the prim.
         UsdImagingPrimAdapterSharedPtr adapter = _GetPrimAdapter(prim);
+        // Authoring or removing normals can change the computation graph.
+        if (propertyName == HdTokens->normals ||
+            propertyName == UsdImagingTokens->primvarsNormals) {
+            return HdChangeTracker::AllDirty;
+        }
         HdDirtyBits dirtyBits =
             adapter->ProcessPropertyChange(prim, cachePath, propertyName);
         
@@ -538,7 +539,7 @@ UsdSkelImagingSkeletonAdapter::MarkDirty(const UsdPrim& prim,
                     cachePath,
                     _ComputationType::Points),
                 HdExtComputation::DirtySceneInput);
-            if (_IsEnabledNormalsComputations()) {
+            if (_GetSkinnedPrimData(cachePath)->HasNormalsComputation()) {
                 index->MarkSprimDirty(
                     _GetSkinningComputationPath(
                         cachePath,
@@ -555,7 +556,7 @@ UsdSkelImagingSkeletonAdapter::MarkDirty(const UsdPrim& prim,
                     cachePath,
                     _ComputationType::Points),
                 HdExtComputation::DirtySceneInput);
-            if (_IsEnabledNormalsComputations()) {
+            if (_GetSkinnedPrimData(cachePath)->HasNormalsComputation()) {
                 index->MarkSprimDirty(
                     _GetSkinningInputAggregatorComputationPath(
                         cachePath,
@@ -2620,6 +2621,11 @@ UsdSkelImagingSkeletonAdapter::_RemoveSkinnedPrimAndComputations(
     const SdfPath& cachePath,
     UsdImagingIndexProxy* index)
 {
+    const _SkinnedPrimData* primData = _GetSkinnedPrimData(cachePath);
+    if (!primData) {
+        return;
+    }
+
     TF_DEBUG(USDIMAGING_CHANGES).Msg(
                 "[SkeletonAdapter::_RemovePrim] Remove skinned prim %s and its "
                 "computations.\n", cachePath.GetText());
@@ -2638,7 +2644,7 @@ UsdSkelImagingSkeletonAdapter::_RemoveSkinnedPrimAndComputations(
             _ComputationType::Points);
     index->RemoveSprim(HdPrimTypeTokens->extComputation, aggrCompPath);
 
-    if (_IsEnabledNormalsComputations()) {
+    if (primData->HasNormalsComputation()) {
         compPath =
             _GetSkinningComputationPath(cachePath, _ComputationType::Normals);
         index->RemoveSprim(HdPrimTypeTokens->extComputation, compPath);
@@ -2939,7 +2945,7 @@ UsdSkelImagingSkeletonAdapter::_TrackSkinnedPrimVariability(
 
     if (_IsAffectedByTimeVaryingSkelAnim(cachePath)) {
         (*timeVaryingBits) |= HdChangeTracker::DirtyPoints;
-        if (_IsEnabledNormalsComputations()) {
+        if (_GetSkinnedPrimData(cachePath)->HasNormalsComputation()) {
             (*timeVaryingBits) |= HdChangeTracker::DirtyNormals;
         }
         HD_PERF_COUNTER_INCR(UsdImagingTokens->usdVaryingPrimvar);
@@ -3249,10 +3255,21 @@ UsdSkelImagingSkeletonAdapter::_SkinnedPrimData::_SkinnedPrimData(
             normalsInterpolation = pv.GetInterpolation();
         } else {
             const UsdGeomMesh mesh(skinningQuery.GetPrim());
-            normalsInterpolation = mesh.GetNormalsInterpolation();
+            if (mesh && mesh.GetNormalsAttr().HasAuthoredValue()) {
+                normalsInterpolation = mesh.GetNormalsInterpolation();
+            }
         }
     }
 }
 
+
+bool
+UsdSkelImagingSkeletonAdapter::_SkinnedPrimData::HasNormalsComputation() const
+{
+    return _IsEnabledNormalsComputations() &&
+        (normalsInterpolation == UsdGeomTokens->vertex ||
+         normalsInterpolation == UsdGeomTokens->varying ||
+         normalsInterpolation == UsdGeomTokens->faceVarying);
+}
 
 PXR_NAMESPACE_CLOSE_SCOPE
