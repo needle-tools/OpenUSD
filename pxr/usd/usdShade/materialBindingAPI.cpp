@@ -599,6 +599,22 @@ UsdShadeMaterialBindingAPI::BindingsAtPrim::BindingsAtPrim(
     if (matBindingPropNames.empty())
         return;
 
+    // Legacy assets may author a binding without applying the API. A layer
+    // that explicitly removes the API from a referenced asset has opted out.
+    if (!materialBindingAPIApplied) {
+        static const TfToken bindingAPI("MaterialBindingAPI");
+        for (const SdfPrimSpecHandle &spec : prim.GetPrimStack()) {
+            SdfTokenListOp schemas;
+            if (spec->GetLayer()->HasField(spec->GetPath(), UsdTokens->apiSchemas, &schemas)) {
+                const auto &deleted = schemas.GetDeletedItems();
+                if (std::find(deleted.begin(), deleted.end(), bindingAPI) != deleted.end()) {
+                    return;
+                }
+                if (schemas.IsExplicit()) break;
+            }
+        }
+    }
+
     auto foundMatBindingProp = [&matBindingPropNames](const TfToken &relName) {
         return std::find(matBindingPropNames.begin(), matBindingPropNames.end(),
                     relName) != matBindingPropNames.end();
