@@ -131,6 +131,9 @@ UsdSkelImagingSkeletonAdapter::Populate(
         // the skeleton prim on its behalf.
         index->InsertRprim(HdPrimTypeTokens->mesh, prim.GetPath(),
                            prim, shared_from_this());
+        if (const auto& animation = skelData->skelQuery.GetAnimQuery()) {
+            index->AddDependency(skelPath, animation.GetPrim());
+        }
     }
 
     // Insert computations for each skinned prim targeted by this
@@ -173,6 +176,9 @@ UsdSkelImagingSkeletonAdapter::Populate(
             const _SkinnedPrimData primData(skelPath, skelData->skelQuery,
                     query, skelRootPath, this);
             _skinnedPrimDataCache[skinnedPrimPath] = primData;
+            if (primData.animQuery) {
+                index->AddDependency(skinnedPrimPath, primData.animQuery.GetPrim());
+            }
 
             std::vector<_ComputationType> computationTypes = {
                 _ComputationType::Points
@@ -353,6 +359,15 @@ UsdSkelImagingSkeletonAdapter::ProcessPropertyChange(
     const SdfPath& cachePath,
     const TfToken& propertyName)
 {
+    // Animation source properties can be edited without advancing time.
+    // MarkDirty propagates the primvar change to the skinning computations.
+    if (propertyName == UsdSkelTokens->translations ||
+        propertyName == UsdSkelTokens->rotations ||
+        propertyName == UsdSkelTokens->scales ||
+        propertyName == UsdSkelTokens->blendShapeWeights) {
+        return HdChangeTracker::DirtyPrimvar;
+    }
+
     if (_IsCallbackForSkeleton(prim)) {
         if (propertyName == UsdGeomTokens->visibility) {
             return HdChangeTracker::DirtyVisibility;
