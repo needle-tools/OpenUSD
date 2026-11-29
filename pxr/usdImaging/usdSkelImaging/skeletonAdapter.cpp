@@ -121,8 +121,8 @@ UsdSkelImagingSkeletonAdapter::Populate(
     if (_skelDataCache.find(skelPath) == _skelDataCache.end()) {
         // New skeleton prim
         // - Add bone mesh cache entry for the skeleton
-        auto skelData = std::make_shared<_SkelData>();
-        skelData->skelQuery = _skelCache.GetSkelQuery(UsdSkelSkeleton(prim));
+        auto skelData = std::make_shared<_SkelData>(
+            _skelCache.GetSkelQuery(UsdSkelSkeleton(prim)));
         _skelDataCache[skelPath] = skelData;
 
         // Insert mesh prim to visualize the bone mesh for the skeleton.
@@ -1450,36 +1450,6 @@ _GetInfluences(const UsdSkelSkinningQuery& skinningQuery,
 
 
 bool
-_ComputeSkinningTransforms(const UsdSkelSkeletonQuery& skelQuery,
-                           const UsdSkelSkinningQuery& skinningQuery,
-                           UsdTimeCode time,
-                           VtMatrix4fArray* xforms)
-{
-    HD_TRACE_FUNCTION();
-    // PERFORMANCE:
-    // Would be better to query skinning transforms only once per
-    // skeleton, and share the results across each skinned prim.
-    VtMatrix4fArray xformsInSkelOrder;
-    if (skelQuery.ComputeSkinningTransforms(&xformsInSkelOrder, time)) {
-        
-        if (skinningQuery.GetJointMapper()) {
-            // Each skinned prim may specify its own ordering of joints.
-            // (eg., because only a subset set of joints may apply to the prim).
-            // Return the remapped results.
-            return skinningQuery.GetJointMapper()->RemapTransforms(
-                xformsInSkelOrder, xforms);
-        } else {
-            // Prim does not specify a joint order, so joints are returned
-            // in skel order.
-            *xforms = std::move(xformsInSkelOrder);
-            return true;
-        }
-    }
-    return false;
-}
-               
-
-bool
 _ComputeSubShapeWeights(const UsdSkelSkeletonQuery& skelQuery,
                         const UsdSkelBlendShapeQuery& blendShapeQuery,
                         const UsdSkelSkinningQuery& skinningQuery,
@@ -1519,6 +1489,67 @@ _ComputeSubShapeWeights(const UsdSkelSkeletonQuery& skelQuery,
 }
 
 } // namespace
+
+UsdSkelImagingSkeletonAdapter::_SkelData::_SkelData(
+    const UsdSkelSkeletonQuery& query) : skelQuery(query)
+{
+    if (const UsdPrim prim = query.GetPrim()) {
+        _stageNotice = TfNotice::Register(TfCreateWeakPtr(this),
+            &_SkelData::_OnStageChanged, prim.GetStage());
+    }
+}
+
+UsdSkelImagingSkeletonAdapter::_SkelData::~_SkelData()
+{
+    TfNotice::Revoke(_stageNotice);
+}
+
+void
+UsdSkelImagingSkeletonAdapter::_SkelData::_SetSampleTime(UsdTimeCode time) const
+{
+    if (_inputsDirty.exchange(false)) {
+        _world.Clear();
+        _haveTransforms = false;
+    }
+    if (_world.GetTime() != time) {
+        _world.SetTime(time);
+        _haveTransforms = false;
+    }
+}
+
+GfMatrix4d
+UsdSkelImagingSkeletonAdapter::_SkelData::GetWorldTransform(
+    const UsdPrim& prim, UsdTimeCode time) const
+{
+    std::lock_guard<std::mutex> lock(_sampleMutex);
+    _SetSampleTime(time);
+    return _world.GetLocalToWorldTransform(prim);
+}
+
+bool
+UsdSkelImagingSkeletonAdapter::_SkelData::GetSkinningTransforms(
+    const UsdSkelSkinningQuery& binding, UsdTimeCode time,
+    VtMatrix4fArray* result) const
+{
+    HD_TRACE_FUNCTION();
+    VtMatrix4fArray pose;
+    {
+        std::lock_guard<std::mutex> lock(_sampleMutex);
+        _SetSampleTime(time);
+        if (!_haveTransforms) {
+            _haveTransforms = skelQuery.ComputeSkinningTransforms(&_jointTransforms, time);
+            if (!_haveTransforms) return false;
+        }
+        pose = _jointTransforms;
+    }
+    // Only the skeleton-space pose is shared. Each mesh keeps its own joint order.
+    if (const auto& mapper = binding.GetJointMapper()) {
+        return mapper->RemapTransforms(pose, result);
+    }
+    *result = std::move(pose);
+    return true;
+}
+
 
 
 // Extract the Scale & Shear parts of 4x4 matrices by removing the
@@ -1675,18 +1706,10 @@ UsdSkelImagingSkeletonAdapter::_GetExtComputationInputForSkinningComputation(
         }
     }
 
-    // primWorldToLocal
-    if (name == UsdSkelImagingExtComputationLegacyInputNameTokens
-                    ->primWorldToLocal) {
-        UsdGeomXformCache xformCache(time);
-        GfMatrix4d primWorldToLocal =
-                xformCache.GetLocalToWorldTransform(prim).GetInverse();
-        return VtValue(primWorldToLocal);
-    }
-    
     // skinningXforms, skinningScaleXforms,
     // skinningDualQuats, skelLocalToWorld, blendShapeWeights
-    if (name == UsdSkelImagingExtComputationInputNameTokens
+    if (name == UsdSkelImagingExtComputationLegacyInputNameTokens->primWorldToLocal ||
+        name == UsdSkelImagingExtComputationInputNameTokens
                     ->skinningXforms ||
         name == UsdSkelImagingExtComputationInputNameTokens
                     ->skinningScaleXforms ||
@@ -1709,6 +1732,10 @@ UsdSkelImagingSkeletonAdapter::_GetExtComputationInputForSkinningComputation(
             return VtValue();
         }
 
+        if (name == UsdSkelImagingExtComputationLegacyInputNameTokens->primWorldToLocal) {
+            return VtValue(skelData->GetWorldTransform(prim, time).GetInverse());
+        }
+
         if (name == UsdSkelImagingExtComputationInputNameTokens
                         ->skinningXforms ||
             name == UsdSkelImagingExtComputationInputNameTokens
@@ -1718,8 +1745,7 @@ UsdSkelImagingSkeletonAdapter::_GetExtComputationInputForSkinningComputation(
             // Compute skinningXforms
             VtMatrix4fArray skinningXforms;
             if (!skinnedPrimData->hasJointInfluences ||
-                !_ComputeSkinningTransforms(skelData->skelQuery,
-                                            skinnedPrimData->skinningQuery,
+                !skelData->GetSkinningTransforms(skinnedPrimData->skinningQuery,
                                             time, &skinningXforms)) {
                 skinningXforms.assign(
                     skinnedPrimData->skinningQuery.GetJointMapper() ?
@@ -1784,9 +1810,6 @@ UsdSkelImagingSkeletonAdapter::_GetExtComputationInputForSkinningComputation(
 
         if (name == UsdSkelImagingExtComputationLegacyInputNameTokens
                         ->skelLocalToWorld) {
-            // PERFORMANCE:
-            // Would be better if we could access a shared xformCache here?
-            UsdGeomXformCache xformCache(time);
 
             UsdPrim skelPrim(skelData->skelQuery.GetPrim());
             if (skelPrim.IsInPrototype()) {
@@ -1797,7 +1820,7 @@ UsdSkelImagingSkeletonAdapter::_GetExtComputationInputForSkinningComputation(
                 }
             }
             GfMatrix4d skelLocalToWorld =
-                xformCache.GetLocalToWorldTransform(skelPrim);
+                skelData->GetWorldTransform(skelPrim, time);
             return VtValue(skelLocalToWorld);
         }
     }
@@ -2115,8 +2138,8 @@ UsdSkelImagingSkeletonAdapter::_SampleExtComputationInputForSkinningComputation(
                     sampleTimes[i] = times[i] - time.GetValue();
 
                     VtMatrix4fArray skinningXforms;
-                    if (!_ComputeSkinningTransforms(
-                            skelData->skelQuery, skinnedPrimData->skinningQuery,
+                    if (!skelData->GetSkinningTransforms(
+                            skinnedPrimData->skinningQuery,
                             times[i], &skinningXforms)) {
                         _InitIdentityXforms(skelData->skelQuery,
                                             skinnedPrimData->skinningQuery,

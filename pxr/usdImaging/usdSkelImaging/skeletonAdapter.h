@@ -19,6 +19,11 @@
 #include "pxr/usd/usdSkel/skeleton.h"
 #include "pxr/usd/usdSkel/skeletonQuery.h"
 
+#include "pxr/usd/usd/notice.h"
+#include "pxr/usd/usdGeom/xformCache.h"
+
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -457,7 +462,12 @@ private:
     /// Populated skeleton state
     // ---------------------------------------------------------------------- //
     /// Data for a skel instance.
-    struct _SkelData {
+    struct _SkelData : TfWeakBase {
+        explicit _SkelData(const UsdSkelSkeletonQuery& query);
+        ~_SkelData();
+        bool GetSkinningTransforms(const UsdSkelSkinningQuery& binding,
+                                   UsdTimeCode time, VtMatrix4fArray* result) const;
+        GfMatrix4d GetWorldTransform(const UsdPrim& prim, UsdTimeCode time) const;
 
         UsdSkelSkeletonQuery skelQuery;
         SdfPathSet skelRootPaths;
@@ -474,6 +484,15 @@ private:
         TfToken ComputePurpose() const;
 
     private:
+        void _OnStageChanged(const UsdNotice::StageContentsChanged&) { _inputsDirty = true; }
+        void _SetSampleTime(UsdTimeCode time) const;
+        TfNotice::Key _stageNotice;
+        mutable std::atomic<bool> _inputsDirty{true};
+        mutable std::mutex _sampleMutex;
+        mutable UsdGeomXformCache _world;
+        mutable VtMatrix4fArray _jointTransforms;
+        mutable bool _haveTransforms = false;
+
         // Cache of a mesh for a skeleton (at rest)
         // TODO: Dedupe this infromation across UsdSkelSkeleton instances.
         VtVec3fArray    _boneMeshPoints;
