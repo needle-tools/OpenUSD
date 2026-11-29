@@ -6,6 +6,7 @@
 #include <fstream>
 #include <vector>
 #include <atomic>
+#include <cstdint>
 
 // IMPORT LOCAL LIBRARIES
 #include "resolver.h"
@@ -18,22 +19,25 @@ HttpResolver::HttpResolver() : ArDefaultResolver() {}
 HttpResolver::~HttpResolver() {}
 
 struct AssetData {
-    int ptrToContent;
-    int length;
+    std::uintptr_t ptrToContent;
+    size_t length;
 };
 
-EM_ASYNC_JS(void, fetch_asset, (const char* route, int dataPtr), {
+EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
     const routeString = UTF8ToString(route);
     const heap32 = () => typeof GROWABLE_HEAP_I32 === 'function' ? GROWABLE_HEAP_I32() : HEAP32;
     const heap8 = () => typeof GROWABLE_HEAP_U8 === 'function' ? GROWABLE_HEAP_U8() : HEAPU8;
     const analyzePath = Module['FS_analyzePath'] || (typeof FS !== 'undefined' ? FS.analyzePath.bind(FS) : null);
     const readFileFromFs = Module['FS_readFile'] || (typeof FS !== 'undefined' ? FS.readFile.bind(FS) : null);
     const writeBytes = (bytes) => {
-        const ptr = _malloc(bytes.byteLength);
+        const ptr = _malloc(bytes.byteLength) >>> 0;
+        if (!ptr && bytes.byteLength) {
+            throw new RangeError('Insufficient WebAssembly memory for asset: ' + routeString);
+        }
         heap8().set(bytes, ptr);
         const view = heap32();
-        view[dataPtr >> 2] = ptr;
-        view[(dataPtr >> 2) + 1] = bytes.byteLength;
+        view[dataPtr >>> 2] = ptr;
+        view[(dataPtr >>> 2) + 1] = bytes.byteLength;
         return ptr;
     };
     const emitProgress = (detail) => {
@@ -47,8 +51,8 @@ EM_ASYNC_JS(void, fetch_asset, (const char* route, int dataPtr), {
     };
     const fail = () => {
         const view = heap32();
-        view[dataPtr >> 2] = 0;
-        view[(dataPtr >> 2) + 1] = 0;
+        view[dataPtr >>> 2] = 0;
+        view[(dataPtr >>> 2) + 1] = 0;
     };
 
     try {
@@ -64,16 +68,17 @@ EM_ASYNC_JS(void, fetch_asset, (const char* route, int dataPtr), {
         catch (_) {}
         filesystemCandidates.push(routeString);
         for (const candidate of [...new Set(filesystemCandidates)]) {
+            let bytes;
             try {
                 if (!analyzePath || !readFileFromFs) continue;
                 const analysis = analyzePath(candidate);
                 if (!analysis?.exists || analysis?.object?.isFolder) continue;
-                const bytes = readFileFromFs(candidate);
-                writeBytes(bytes);
-                emitProgress({ state: 'done', loaded: bytes.byteLength, total: bytes.byteLength });
-                return;
+                bytes = readFileFromFs(candidate);
             }
-            catch (_) {}
+            catch (_) { continue; }
+            writeBytes(bytes);
+            emitProgress({ state: 'done', loaded: bytes.byteLength, total: bytes.byteLength });
+            return;
         }
 
         const response = await fetch(routeString);
@@ -146,7 +151,7 @@ std::filesystem::path HttpResolver::FetchAndSaveAsset(const std::string& route,
         }
 
         AssetData* data = new AssetData();
-        fetch_asset(route.c_str(), reinterpret_cast<int>(data));
+        fetch_asset(route.c_str(), data);
         if (data->ptrToContent == 0 || data->length == 0) {
             delete data;
             return std::filesystem::path();

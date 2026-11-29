@@ -322,7 +322,7 @@ set_target_properties(${BINDINGS_NAME}
 target_compile_options(${BINDINGS_NAME} PRIVATE "SHELL: -lembind -pthread")
 target_link_options(${BINDINGS_NAME} PRIVATE "SHELL: ${HD_EMSCRIPTEN_LINK_OPTIMIZATION} -s EXPORT_NAME='getUsdModule' \
     -s MODULARIZE=1 -lembind -s PTHREAD_POOL_SIZE=10 ${HD_EMSCRIPTEN_ASYNC_FLAGS} \
-    -sIMPORTED_MEMORY=1 --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/js/MemoryConfiguration.js  \
+    -sIMPORTED_MEMORY=1 -sMAXIMUM_MEMORY=4GB --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/js/MemoryConfiguration.js  \
     --post-js ${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerRuntimeExports.js \
     --post-js ${HD_EMSCRIPTEN_RUNTIME_POST_JS} \
     --extern-post-js ${HD_EMSCRIPTEN_EXTERN_EXPORTS}")
