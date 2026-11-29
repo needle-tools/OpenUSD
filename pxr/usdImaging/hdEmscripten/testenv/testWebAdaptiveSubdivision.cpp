@@ -279,6 +279,46 @@ _TestAsymmetricBudget()
 }
 
 void
+_TestAdaptiveRateReuseAcrossPoints()
+{
+    auto points = _CubePoints();
+    const auto refiner = PxOsdRefinerFactory::Create(
+        _Cube(PxOsdOpenSubdivTokens->catmullClark), TfToken());
+    Adaptive subdivision;
+    Adaptive::Settings settings;
+    assert(subdivision.Build(refiner, points.data(), 8, settings));
+    VtVec3fArray firstPositions, firstNormals;
+    assert(subdivision.EvaluatePositions(points.data(), 8,
+        &firstPositions, &firstNormals));
+
+    for (float &value : points) {
+        value *= 2.0f;
+    }
+    bool changed = true;
+    assert(subdivision.Update(points.data(), 8, &changed));
+    assert(!changed);
+    VtVec3fArray scaledPositions, scaledNormals;
+    assert(subdivision.EvaluatePositions(points.data(), 8,
+        &scaledPositions, &scaledNormals));
+    assert(scaledPositions.size() == firstPositions.size());
+    for (size_t i = 0; i < firstPositions.size(); ++i) {
+        assert((scaledPositions[i] - 2.0f * firstPositions[i]).GetLength() < 1e-5f);
+    }
+
+    points[0] -= 3.0f;
+    points[10] += 2.0f;
+    assert(subdivision.Update(points.data(), 8, &changed));
+    Adaptive fresh;
+    assert(fresh.Build(refiner, points.data(), 8, settings));
+    assert(subdivision.GetEdgeRates() == fresh.GetEdgeRates());
+    VtIntArray counts, indices, freshCounts, freshIndices;
+    std::vector<int> faces, freshFaces;
+    subdivision.GetTriangles(&counts, &indices, &faces);
+    fresh.GetTriangles(&freshCounts, &freshIndices, &freshFaces);
+    assert(counts == freshCounts && indices == freshIndices && faces == freshFaces);
+}
+
+void
 _TestMeshInvalidation()
 {
     using Invalidation = HdEmscriptenMeshInvalidation;
@@ -426,6 +466,7 @@ int main()
     _TestFlatBilinearGrid();
     _TestSharpCreaseNormals();
     _TestAsymmetricBudget();
+    _TestAdaptiveRateReuseAcrossPoints();
     _TestMeshInvalidation();
     _TestUniformRefinerReuseAcrossPoints();
     std::cout << "testWebAdaptiveSubdivision OK" << std::endl;

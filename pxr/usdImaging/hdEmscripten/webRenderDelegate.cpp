@@ -439,11 +439,16 @@ public:
             }
         }
 
-        // Update points
+        // Time-varying points can hold the same value across many samples.
+        // Only a changed value invalidates geometry derived from the points.
+        bool pointsChanged = false;
         if (pointsDirty) {
             VtValue value = delegate->Get(id, HdTokens->points);
-            _points = value.Get<VtVec3fArray>();
-            _normalsValid = false;
+            const VtVec3fArray &points = value.Get<VtVec3fArray>();
+            pointsChanged = points != _points;
+            if (pointsChanged) {
+                _points = points;
+            }
         }
 
         if (topologyDirty) {
@@ -485,19 +490,20 @@ public:
         invalidation.subdivTags = subdivTagsDirty;
         invalidation.displayStyle = displayStyleDirty;
         invalidation.repr = reprDirty;
-        invalidation.points = pointsDirty;
+        invalidation.points = pointsChanged;
         invalidation.adaptive = _UseAdaptiveTessellation();
-        const bool displayTopologyDirty = invalidation.DisplayTopologyDirty();
-        if (pointsDirty || displayTopologyDirty) {
-            _UpdateDisplayGeometry(displayTopologyDirty);
+        bool displayTopologyDirty = invalidation.DisplayTopologyDirty();
+        if (pointsChanged || displayTopologyDirty) {
+            displayTopologyDirty =
+                _UpdateDisplayGeometry(invalidation.BaseTopologyDirty());
             _normalsValid = false;
             if (displayTopologyDirty) {
                 _adjacencyValid = false;
             }
         }
 
-        if (invalidation.GeomSubsetsDirty(
-                *dirtyBits & HdChangeTracker::DirtyMaterialId)) {
+        if (displayTopologyDirty ||
+            (*dirtyBits & HdChangeTracker::DirtyMaterialId)) {
             _UpdateGeomSubsetMaterials(delegate);
         }
 
@@ -508,7 +514,7 @@ public:
             _normalsValid = false;
         }
         if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
-            pointsDirty || displayTopologyDirty) {
+            pointsChanged || displayTopologyDirty) {
             // A new display topology (detail level, adaptive toggle, subdiv
             // tags) invalidates every refined primvar, not only dirty ones.
             _SyncPrimvars(delegate, displayTopologyDirty
@@ -1258,18 +1264,22 @@ private:
     // Adaptive detail: exact Bfr limit-surface evaluation with per-edge
     // curvature-driven rates, bounded by 2^(refineLevel+1) segments per edge
     // and by the triangle count of uniform refinement at refineLevel. The
-    // pattern is rebuilt when topology or control points change, including
-    // animation and baked skinning, so curvature changes stay represented.
-    bool _BuildAdaptiveTopology(bool displayTopologyDirty)
+    // rates are resampled for deformed points, so curvature changes stay
+    // represented while the refiner and any unchanged pattern are reused.
+    bool _UpdateAdaptiveTopology(bool baseTopologyDirty, bool *patternChanged)
     {
         _HdEmscriptenScopedTimer timer(
             std::string("_BuildAdaptiveTopology ") + GetId().GetString());
         const int refineLevel = _GetEffectiveRefineLevel();
         float const *points = reinterpret_cast<float const *>(_points.cdata());
-        const bool reusePattern = !displayTopologyDirty && _adaptive &&
+        const bool reuseRefiner = !baseTopologyDirty && _adaptive &&
             _adaptive->IsValid() && _adaptiveRefineLevel == refineLevel &&
             _adaptive->GetNumCoarseVertices() <= _points.size();
-        if (!reusePattern) {
+        if (reuseRefiner) {
+            if (!_adaptive->Update(points, _points.size(), patternChanged)) {
+                return false;
+            }
+        } else {
             _adaptive.reset();
             PxOsdTopologyRefinerSharedPtr refiner = PxOsdRefinerFactory::Create(
                 _topology.GetPxOsdMeshTopology(), TfToken());
@@ -1286,10 +1296,14 @@ private:
             if (!adaptive->Build(refiner, points, _points.size(), settings)) {
                 return false;
             }
-
+            _adaptive = std::move(adaptive);
+            _adaptiveRefineLevel = refineLevel;
+            *patternChanged = true;
+        }
+        if (*patternChanged) {
             VtIntArray faceVertexCounts;
             VtIntArray faceVertexIndices;
-            adaptive->GetTriangles(
+            _adaptive->GetTriangles(
                 &faceVertexCounts, &faceVertexIndices,
                 &_displayFaceCoarseFaces);
             // Hole faces produce no triangles, so the display topology needs
@@ -1300,13 +1314,10 @@ private:
                 faceVertexCounts,
                 faceVertexIndices,
                 0);
-            _adaptive = std::move(adaptive);
-            _adaptiveRefineLevel = refineLevel;
         }
 
-        VtVec3fArray vertexNormals;
         if (!_adaptive->EvaluatePositions(
-                points, _points.size(), &_displayPoints, &vertexNormals,
+                points, _points.size(), &_displayPoints, nullptr,
                 &_adaptiveNormals)) {
             _adaptive.reset();
             return false;
@@ -1314,7 +1325,7 @@ private:
         return true;
     }
 
-    bool _BuildRefinedTopology(bool displayTopologyDirty)
+    bool _BuildRefinedTopology()
     {
         _HdEmscriptenScopedTimer timer(
             std::string("_BuildRefinedTopology ") + GetId().GetString());
@@ -1332,7 +1343,8 @@ private:
         }
 
         if (_UseAdaptiveTessellation()) {
-            if (_BuildAdaptiveTopology(displayTopologyDirty)) {
+            bool patternChanged;
+            if (_UpdateAdaptiveTopology(true, &patternChanged)) {
                 _usingRefinedTopology = true;
                 _usingAdaptiveTessellation = true;
                 return true;
@@ -1379,10 +1391,13 @@ private:
 
     // Refreshes the display points on the current display topology. Returns
     // false when that topology cannot serve the new points and must be rebuilt.
-    bool _RefreshDisplayPoints()
+    bool _RefreshDisplayPoints(bool *patternChanged)
     {
-        if (!_meshUtil || _points.empty() || _usingAdaptiveTessellation) {
+        if (!_meshUtil || _points.empty()) {
             return false;
+        }
+        if (_usingAdaptiveTessellation) {
+            return _UpdateAdaptiveTopology(false, patternChanged);
         }
         if (!_usingRefinedTopology) {
             return _GetEffectiveRefineLevel() <= 0 ||
@@ -1392,14 +1407,16 @@ private:
             _topologyRefiner, _GetEffectiveRefineLevel(), &_displayPoints);
     }
 
-    void _UpdateDisplayGeometry(bool displayTopologyDirty)
+    bool _UpdateDisplayGeometry(bool baseTopologyDirty)
     {
         _HdEmscriptenScopedTimer timer(
             std::string("_UpdateDisplayGeometry ") + GetId().GetString());
-        // Points-only updates keep the uniform refiner, display topology
-        // and triangulation; only the display points are refreshed.
-        if (displayTopologyDirty || !_RefreshDisplayPoints()) {
-            _BuildRefinedTopology(displayTopologyDirty);
+        bool displayTopologyDirty = baseTopologyDirty;
+        if (baseTopologyDirty || !_RefreshDisplayPoints(&displayTopologyDirty)) {
+            _BuildRefinedTopology();
+            displayTopologyDirty = true;
+        }
+        if (displayTopologyDirty) {
             if (_meshUtil != NULL) {
                 delete _meshUtil;
             }
@@ -1417,23 +1434,29 @@ private:
             _HdEmscriptenScopedTimer publishTimer(
                 std::string("_UpdateDisplayGeometry publish JS ") +
                 GetId().GetString());
-            rPrim.call<void>(
-                "updatePoints",
-                val(typed_memory_view(
-                    3 * displayPoints.size(),
-                    reinterpret_cast<float*>(
-                        const_cast<GfVec3f*>(displayPoints.cdata())))));
-            rPrim.call<void>(
-                "updateIndices",
-                val(typed_memory_view(
-                    3 * _triangulatedIndices.size(),
-                    reinterpret_cast<int32_t*>(_triangulatedIndices.data()))),
-                // Keep authored face identity through triangulation/refinement.
-                // Consumers copy this transient view only when topology changes.
-                val(typed_memory_view(
-                    _trianglePrimitiveParams.size(),
-                    _trianglePrimitiveParams.data())));
+            const val points(typed_memory_view(
+                3 * displayPoints.size(),
+                reinterpret_cast<float*>(
+                    const_cast<GfVec3f*>(displayPoints.cdata()))));
+            const bool updateGeometry = _HasJsMethod(rPrim, "updateGeometry");
+            if (updateGeometry && !displayTopologyDirty) {
+                rPrim.call<void>("updateGeometry", points);
+                return;
+            }
+            const val indices(typed_memory_view(
+                3 * _triangulatedIndices.size(),
+                reinterpret_cast<int32_t*>(_triangulatedIndices.data())));
+            // Keep authored face identity through triangulation/refinement.
+            const val coarseFaceParams(typed_memory_view(
+                _trianglePrimitiveParams.size(), _trianglePrimitiveParams.data()));
+            if (updateGeometry) {
+                rPrim.call<void>("updateGeometry", points, indices, coarseFaceParams);
+            } else {
+                rPrim.call<void>("updatePoints", points);
+                rPrim.call<void>("updateIndices", indices, coarseFaceParams);
+            }
         });
+        return displayTopologyDirty;
     }
 
     void _UpdateGeomSubsetMaterials(HdSceneDelegate *delegate)

@@ -8,7 +8,7 @@ PXR_NAMESPACE_OPEN_SCOPE
 // Which derived mesh state a Sync must rebuild. Uniform refinement and
 // triangulation depend only on topology, subdiv tags and refine level, so
 // points-only frames keep them. Adaptive patterns are measured from the
-// control points, so animated points also change the display triangles.
+// control points, so animated points can change the display triangles.
 struct HdEmscriptenMeshInvalidation
 {
     bool topology = false;
@@ -18,10 +18,14 @@ struct HdEmscriptenMeshInvalidation
     bool points = false;
     bool adaptive = false;
 
+    bool BaseTopologyDirty() const
+    {
+        return topology || subdivTags || displayStyle || repr;
+    }
+
     bool DisplayTopologyDirty() const
     {
-        return topology || subdivTags || displayStyle || repr ||
-            (points && adaptive);
+        return BaseTopologyDirty() || (points && adaptive);
     }
 
     // GeomSubset sections index display triangles.

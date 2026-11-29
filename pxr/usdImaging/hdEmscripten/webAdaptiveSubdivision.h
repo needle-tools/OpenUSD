@@ -23,6 +23,7 @@
 #include "pxr/base/gf/vec3i.h"
 #include "pxr/base/vt/array.h"
 #include "pxr/base/vt/types.h"
+#include "pxr/base/work/loops.h"
 #include "pxr/imaging/pxOsd/refinerFactory.h"
 
 #include <opensubdiv/bfr/parameterization.h>
@@ -34,9 +35,13 @@
 #include <opensubdiv/sdc/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <utility>
 #include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -44,7 +49,10 @@ PXR_NAMESPACE_OPEN_SCOPE
 class HdEmscriptenAdaptiveSubdivision
 {
 public:
-    using Factory = OpenSubdiv::Bfr::RefinerSurfaceFactory<>;
+    using SurfaceCache = OpenSubdiv::Bfr::SurfaceFactoryCacheThreaded<
+        std::shared_mutex, std::shared_lock<std::shared_mutex>,
+        std::unique_lock<std::shared_mutex>>;
+    using Factory = OpenSubdiv::Bfr::RefinerSurfaceFactory<SurfaceCache>;
     using Surface = OpenSubdiv::Bfr::Surface<float>;
     using PointDesc = Surface::PointDescriptor;
     using Parameterization = OpenSubdiv::Bfr::Parameterization;
@@ -105,6 +113,13 @@ public:
         _numCoarseVertices = 0;
         _numCoarseFaces = 0;
         _edgeRates.clear();
+        _requestedEdgeRates.clear();
+        _ClearPattern();
+    }
+
+private:
+    void _ClearPattern()
+    {
         _faceCoordOffsets.clear();
         _faceTriangleOffsets.clear();
         _coordUVs.clear();
@@ -114,6 +129,7 @@ public:
         _triangleCoarseFaces.clear();
     }
 
+public:
     // Build the tessellation pattern for an unrefined refiner. Rates are
     // measured from the given control points. Rebuild when control points
     // change so deformation cannot retain an undersampled flat pattern.
@@ -136,9 +152,34 @@ public:
         _factory.reset(new Factory(*_refiner));
         _numCoarseVertices = static_cast<size_t>(base.GetNumVertices());
         _numCoarseFaces = base.GetNumFaces();
+        _settings = settings;
 
-        _ComputeEdgeRates(points, settings);
-        if (!_BuildPattern()) {
+        bool patternChanged;
+        return Update(points, numPoints, &patternChanged);
+    }
+
+    // Resample curvature without rebuilding the refiner or its surface
+    // factory. Identical tessellation rates preserve display vertex indices
+    // and the mapping from display triangles to authored faces.
+    bool Update(float const *points, size_t numPoints, bool *patternChanged)
+    {
+        if (!_factory || !points || numPoints < _numCoarseVertices) {
+            return false;
+        }
+        std::vector<int> requestedRates = _MeasureEdgeRates(points);
+        *patternChanged = false;
+        if (!_edgeRates.empty() && requestedRates == _requestedEdgeRates) {
+            return true;
+        }
+        _requestedEdgeRates = std::move(requestedRates);
+        auto previousRates = std::move(_edgeRates);
+        _edgeRates = _requestedEdgeRates;
+        _FitTriangleBudget(_settings.triangleBudget);
+        *patternChanged = previousRates.empty() || previousRates != _edgeRates;
+        if (*patternChanged) {
+            _ClearPattern();
+        }
+        if (*patternChanged && !_BuildPattern()) {
             Clear();
             return false;
         }
@@ -173,111 +214,111 @@ public:
         }
         const size_t numDisplayPoints = GetNumPoints();
         outPoints->assign(numDisplayPoints, GfVec3f(0.0f));
-        std::vector<GfVec3f> normalSums(numDisplayPoints, GfVec3f(0.0f));
-        std::vector<GfVec3f> coordNormals(outCornerNormals ? _coordPoints.size() : 0, GfVec3f(0.0f));
-
-        Surface surface;
-        std::vector<float> patchPoints;
+        GfVec3f *displayPoints = outPoints->data();
+        std::vector<GfVec3f> normalSums;
+        std::vector<GfVec3f> coordNormals(_coordPoints.size(), GfVec3f(0.0f));
         std::vector<float> faceScales(_numCoarseFaces, 0.0f);
-        for (int face = 0; face < _numCoarseFaces; ++face) {
-            const int c0 = _faceCoordOffsets[face];
-            const int c1 = _faceCoordOffsets[face + 1];
-            if (c0 == c1 || !_factory->InitVertexSurface(face, &surface)) {
-                continue;
-            }
-            patchPoints.resize(surface.GetNumPatchPoints() * 3);
-            surface.PreparePatchPoints(
-                points, PointDesc(3), patchPoints.data(), PointDesc(3));
-            GfVec3f patchMin(patchPoints[0], patchPoints[1], patchPoints[2]);
-            GfVec3f patchMax = patchMin;
-            for (size_t p = 3; p + 2 < patchPoints.size(); p += 3) {
-                for (int k = 0; k < 3; ++k) {
-                    patchMin[k] = std::min(patchMin[k], patchPoints[p+k]);
-                    patchMax[k] = std::max(patchMax[k], patchPoints[p+k]);
-                }
-            }
-            const float patchScale = (patchMax - patchMin).GetLengthSq();
-            faceScales[face] = patchScale;
-            for (int c = c0; c < c1; ++c) {
-                float p[3], du[3], dv[3];
-                surface.Evaluate(&_coordUVs[2 * c], patchPoints.data(),
-                    PointDesc(3), p, du, dv);
-                const int point = _coordPoints[c];
-                if (_pointOwnerCoord[point] == c) {
-                    (*outPoints)[point] = GfVec3f(p[0], p[1], p[2]);
-                }
-                GfVec3f normal = GfCross(GfVec3f(du[0], du[1], du[2]),
-                                         GfVec3f(dv[0], dv[1], dv[2]));
-                const float length = normal.GetLength();
-                // At a collapsed pole, tiny derivative round-off is not a
-                // usable surface normal. Let the geometric fallback own it.
-                const float derivativeScale = std::max(
-                    GfVec3f(du[0], du[1], du[2]).GetLengthSq(),
-                    GfVec3f(dv[0], dv[1], dv[2]).GetLengthSq());
-                if (length > std::max(derivativeScale, patchScale) * 1e-6f && std::isfinite(length)) {
-                    normal /= length;
-                    normalSums[point] += normal;
-                    if (outCornerNormals) coordNormals[c] = normal;
-                }
-            }
-        }
-
-        // Derivatives can vanish at degenerate limit points; fall back to
-        // area-weighted triangle normals there.
         std::vector<GfVec3f> fallback;
-        for (size_t i = 0; i < numDisplayPoints; ++i) {
-            if (normalSums[i].GetLength() <= 1e-6f) {
-                fallback.assign(numDisplayPoints, GfVec3f(0.0f));
-                for (size_t t = 0; t < GetNumTriangles(); ++t) {
-                    const int a = _coordPoints[_triangleCoords[3 * t + 0]];
-                    const int b = _coordPoints[_triangleCoords[3 * t + 1]];
-                    const int c = _coordPoints[_triangleCoords[3 * t + 2]];
-                    const GfVec3f n = GfCross(
-                        (*outPoints)[b] - (*outPoints)[a],
-                        (*outPoints)[c] - (*outPoints)[a]);
-                    if (n.GetLength() > faceScales[_triangleCoarseFaces[t]] * 1e-8f) {
-                        fallback[a] += n;
-                        fallback[b] += n;
-                        fallback[c] += n;
+
+        WorkParallelForN(_numCoarseFaces, [&](size_t first, size_t end) {
+            Surface surface;
+            std::vector<float> patchPoints;
+            for (size_t face = first; face < end; ++face) {
+                const int c0 = _faceCoordOffsets[face];
+                const int c1 = _faceCoordOffsets[face + 1];
+                if (c0 == c1 || !_factory->InitVertexSurface(face, &surface)) {
+                    continue;
+                }
+                patchPoints.resize(surface.GetNumPatchPoints() * 3);
+                surface.PreparePatchPoints(
+                    points, PointDesc(3), patchPoints.data(), PointDesc(3));
+                GfVec3f patchMin(patchPoints[0], patchPoints[1], patchPoints[2]);
+                GfVec3f patchMax = patchMin;
+                for (size_t p = 3; p + 2 < patchPoints.size(); p += 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        patchMin[k] = std::min(patchMin[k], patchPoints[p+k]);
+                        patchMax[k] = std::max(patchMax[k], patchPoints[p+k]);
                     }
                 }
-                break;
+                const float patchScale = (patchMax - patchMin).GetLengthSq();
+                faceScales[face] = patchScale;
+                for (int c = c0; c < c1; ++c) {
+                    GfVec3f p, du, dv;
+                    surface.Evaluate(&_coordUVs[2 * c], patchPoints.data(),
+                                     PointDesc(3), p.data(), du.data(), dv.data());
+                    const int point = _coordPoints[c];
+                    if (_pointOwnerCoord[point] == c) {
+                        displayPoints[point] = p;
+                    }
+                    GfVec3f normal = GfCross(du, dv);
+                    const float length = normal.GetLength();
+                    // A collapsed pole can have tiny derivatives from
+                    // round-off. Use the geometric fallback there.
+                    const float scale = std::max(
+                        patchScale, std::max(du.GetLengthSq(), dv.GetLengthSq()));
+                    if (length > scale * 1e-6f && std::isfinite(length)) {
+                        coordNormals[c] = normal / length;
+                    }
+                }
+            }
+        }, _faceGrainSize);
+
+        // A shared point can receive normals from several faces. Sum in
+        // face order only when requested or needed by a degenerate corner.
+        const auto sumPointNormals = [&]() {
+            if (!normalSums.empty()) return;
+            normalSums.assign(numDisplayPoints, GfVec3f(0.0f));
+            for (size_t c = 0; c < coordNormals.size(); ++c) {
+                normalSums[_coordPoints[c]] += coordNormals[c];
+            }
+        };
+        if (outCornerNormals) {
+            // Corner normals preserve authored creases. Most triangles have
+            // usable derivatives at all three corners and need no fallback.
+            outCornerNormals->resize(_triangleCoords.size());
+            GfVec3f *cornerNormals = outCornerNormals->data();
+            for (size_t t = 0; t < GetNumTriangles(); ++t) {
+                const int *coords = &_triangleCoords[3 * t];
+                GfVec3f *normals = cornerNormals + 3 * t;
+                bool needsFaceNormal = false;
+                for (int corner = 0; corner < 3; ++corner) {
+                    normals[corner] = coordNormals[coords[corner]];
+                    needsFaceNormal |= normals[corner].GetLengthSq() == 0.0f;
+                }
+                if (!needsFaceNormal) continue;
+
+                const int a = _coordPoints[coords[0]];
+                const int b = _coordPoints[coords[1]];
+                const int c = _coordPoints[coords[2]];
+                GfVec3f faceNormal = GfCross(
+                    (*outPoints)[b] - (*outPoints)[a],
+                    (*outPoints)[c] - (*outPoints)[a]);
+                const float area = faceNormal.GetLength();
+                const bool validFace =
+                    area > faceScales[_triangleCoarseFaces[t]] * 1e-8f &&
+                    std::isfinite(area);
+                if (validFace) faceNormal /= area;
+                for (int corner = 0; corner < 3; ++corner) {
+                    if (normals[corner].GetLengthSq() != 0.0f) continue;
+                    if (validFace) {
+                        normals[corner] = faceNormal;
+                    } else {
+                        sumPointNormals();
+                        normals[corner] = _ResolvePointNormal(
+                            normalSums[_coordPoints[coords[corner]]],
+                            _coordPoints[coords[corner]], *outPoints,
+                            faceScales, &fallback);
+                    }
+                }
             }
         }
 
-        outNormals->resize(numDisplayPoints);
-        for (size_t i = 0; i < numDisplayPoints; ++i) {
-            GfVec3f normal = normalSums[i];
-            if (normal.GetLength() <= 1e-6f && !fallback.empty()) {
-                normal = fallback[i];
-            }
-            if (normal.Normalize() <= 0.0f) {
-                normal = GfVec3f(0.0f, 0.0f, 1.0f);
-            }
-            (*outNormals)[i] = normal;
-        }
-        if (outCornerNormals) {
-            // Position indices are shared across patch boundaries. Shading
-            // normals remain per-face, preserving authored sharp creases.
-            outCornerNormals->resize(_triangleCoords.size());
-            for (size_t t = 0; t < GetNumTriangles(); ++t) {
-                const int a = _coordPoints[_triangleCoords[3*t]];
-                const int b = _coordPoints[_triangleCoords[3*t+1]];
-                const int c = _coordPoints[_triangleCoords[3*t+2]];
-                GfVec3f faceNormal = GfCross((*outPoints)[b]-(*outPoints)[a], (*outPoints)[c]-(*outPoints)[a]);
-                const float area = faceNormal.GetLength();
-                if (area > faceScales[_triangleCoarseFaces[t]] * 1e-8f && std::isfinite(area)) {
-                    faceNormal /= area;
-                } else {
-                    faceNormal = GfVec3f(0.0f);
-                }
-                for (int corner = 0; corner < 3; ++corner) {
-                    const int coord = _triangleCoords[3*t+corner];
-                    GfVec3f normal = coordNormals[coord];
-                    if (normal.GetLength() <= 1e-6f) normal = faceNormal;
-                    if (normal.GetLength() <= 1e-6f) normal = (*outNormals)[_coordPoints[coord]];
-                    (*outCornerNormals)[3*t+corner] = normal;
-                }
+        if (outNormals) {
+            sumPointNormals();
+            outNormals->resize(numDisplayPoints);
+            for (size_t i = 0; i < numDisplayPoints; ++i) {
+                (*outNormals)[i] = _ResolvePointNormal(
+                    normalSums[i], i, *outPoints, faceScales, &fallback);
             }
         }
         return true;
@@ -389,14 +430,49 @@ public:
     }
 
 private:
-    static float _Angle(GfVec3f a, GfVec3f b)
+    static constexpr size_t _faceGrainSize = 128;
+
+    GfVec3f _ResolvePointNormal(
+        GfVec3f normal,
+        size_t point,
+        VtVec3fArray const &points,
+        std::vector<float> const &faceScales,
+        std::vector<GfVec3f> *fallback) const
     {
-        const float la = a.Normalize();
-        const float lb = b.Normalize();
-        if (la <= 0.0f || lb <= 0.0f ||
-            !std::isfinite(la) || !std::isfinite(lb)) {
-            return 0.0f;
+        // Derivatives can vanish at degenerate limit points. Compute the
+        // area-weighted triangle normals only if a caller needs one.
+        if (normal.GetLength() <= 1e-6f) {
+            if (fallback->empty()) {
+                fallback->assign(GetNumPoints(), GfVec3f(0.0f));
+                for (size_t t = 0; t < GetNumTriangles(); ++t) {
+                    const int a = _coordPoints[_triangleCoords[3 * t]];
+                    const int b = _coordPoints[_triangleCoords[3 * t + 1]];
+                    const int c = _coordPoints[_triangleCoords[3 * t + 2]];
+                    const GfVec3f n = GfCross(points[b] - points[a],
+                                               points[c] - points[a]);
+                    if (n.GetLength() > faceScales[_triangleCoarseFaces[t]] * 1e-8f) {
+                        (*fallback)[a] += n;
+                        (*fallback)[b] += n;
+                        (*fallback)[c] += n;
+                    }
+                }
+            }
+            normal = (*fallback)[point];
         }
+        if (normal.Normalize() <= 0.0f) {
+            normal = GfVec3f(0.0f, 0.0f, 1.0f);
+        }
+        return normal;
+    }
+
+    static bool _NormalizeDirection(GfVec3f *direction)
+    {
+        const float length = direction->Normalize();
+        return length > 0.0f && std::isfinite(length);
+    }
+
+    static float _Angle(GfVec3f const &a, GfVec3f const &b)
+    {
         return std::acos(std::max(-1.0f, std::min(1.0f, GfDot(a, b))));
     }
 
@@ -409,6 +485,7 @@ private:
         const Parameterization param = surface.GetParameterization();
         GfVec3f positions[kSamples];
         GfVec3f normals[kSamples];
+        bool validNormals[kSamples];
         for (int k = 0; k < kSamples; ++k) {
             float uv[2];
             param.GetEdgeCoord(
@@ -418,16 +495,24 @@ private:
             positions[k] = GfVec3f(p[0], p[1], p[2]);
             normals[k] = GfCross(GfVec3f(du[0], du[1], du[2]),
                                  GfVec3f(dv[0], dv[1], dv[2]));
+            validNormals[k] = _NormalizeDirection(&normals[k]);
         }
 
         float normalTurn = 0.0f;
         for (int k = 0; k + 1 < kSamples; ++k) {
-            normalTurn += _Angle(normals[k], normals[k + 1]);
+            if (validNormals[k] && validNormals[k + 1]) {
+                normalTurn += _Angle(normals[k], normals[k + 1]);
+            }
         }
         float chordTurn = 0.0f;
+        GfVec3f previousChord = positions[1] - positions[0];
+        bool previousValid = _NormalizeDirection(&previousChord);
         for (int k = 1; k + 1 < kSamples; ++k) {
-            chordTurn += _Angle(positions[k] - positions[k - 1],
-                                positions[k + 1] - positions[k]);
+            GfVec3f chord = positions[k + 1] - positions[k];
+            const bool valid = _NormalizeDirection(&chord);
+            if (previousValid && valid) chordTurn += _Angle(previousChord, chord);
+            previousChord = chord;
+            previousValid = valid;
         }
 
         const float tolerance = settings.maxSegmentAngle > 0.0f
@@ -440,41 +525,53 @@ private:
         return std::max(1, std::min(std::max(1, settings.maxEdgeRate), rate));
     }
 
-    void _ComputeEdgeRates(float const *points, Settings const &settings)
+    std::vector<int> _MeasureEdgeRates(float const *points) const
     {
         TopologyLevel const &base = _refiner->GetLevel(0);
-        _edgeRates.assign(base.GetNumEdges(), 0);
+        std::vector<std::atomic<int>> sharedRates(base.GetNumEdges());
+        for (auto &rate : sharedRates) rate.store(1, std::memory_order_relaxed);
 
-        Surface surface;
-        std::vector<float> patchPoints;
-        for (int face = 0; face < _numCoarseFaces; ++face) {
-            ConstIndexArray faceEdges = base.GetFaceEdges(face);
-            // Both incident faces contribute: a crease may separate a flat
-            // patch from one with stronger normal curvature.
-            if (!_factory->InitVertexSurface(face, &surface)) continue;
-            patchPoints.resize(surface.GetNumPatchPoints() * 3);
-            surface.PreparePatchPoints(
-                points, PointDesc(3), patchPoints.data(), PointDesc(3));
-            for (int i = 0; i < faceEdges.size(); ++i) {
-                int &rate = _edgeRates[faceEdges[i]];
-                rate = std::max(rate, _MeasureEdgeRate(
-                    surface, patchPoints.data(), i, settings));
+        WorkParallelForN(_numCoarseFaces, [&](size_t first, size_t end) {
+            Surface surface;
+            std::vector<float> patchPoints;
+            for (size_t face = first; face < end; ++face) {
+                const ConstIndexArray edges = base.GetFaceEdges(face);
+                if (!_factory->InitVertexSurface(face, &surface)) continue;
+                patchPoints.resize(surface.GetNumPatchPoints() * 3);
+                surface.PreparePatchPoints(
+                    points, PointDesc(3), patchPoints.data(), PointDesc(3));
+                for (int i = 0; i < edges.size(); ++i) {
+                    // Take the max across both incident faces, including
+                    // either side of a crease. Only this integer is shared.
+                    auto &rate = sharedRates[edges[i]];
+                    int previous = rate.load(std::memory_order_relaxed);
+                    if (previous >= _settings.maxEdgeRate) continue;
+                    const int measured = _MeasureEdgeRate(
+                        surface, patchPoints.data(), i, _settings);
+                    while (measured > previous && !rate.compare_exchange_weak(
+                        previous, measured, std::memory_order_relaxed)) {}
+                }
             }
+        }, _faceGrainSize);
+        std::vector<int> rates(sharedRates.size());
+        for (size_t i = 0; i < rates.size(); ++i) {
+            rates[i] = sharedRates[i].load(std::memory_order_relaxed);
         }
-        for (int &rate : _edgeRates) {
-            rate = std::max(rate, 1);
-        }
+        return rates;
+    }
 
-        if (settings.triangleBudget == 0) {
+    void _FitTriangleBudget(size_t triangleBudget)
+    {
+        if (triangleBudget == 0) {
             return;
         }
         for (int iteration = 0; iteration < 16; ++iteration) {
             const double estimate = _EstimateTriangles();
-            if (estimate <= static_cast<double>(settings.triangleBudget)) {
+            if (estimate <= static_cast<double>(triangleBudget)) {
                 return;
             }
             const double scale = std::sqrt(
-                static_cast<double>(settings.triangleBudget) / estimate);
+                static_cast<double>(triangleBudget) / estimate);
             bool changed = false;
             for (int &rate : _edgeRates) {
                 const int scaled = std::max(1,
@@ -632,6 +729,8 @@ private:
     std::unique_ptr<Factory> _factory;
     size_t _numCoarseVertices = 0;
     int _numCoarseFaces = 0;
+    Settings _settings;
+    std::vector<int> _requestedEdgeRates;
     std::vector<int> _edgeRates;
     // Per coarse face: [offset, next offset) into coords / triangles.
     std::vector<int> _faceCoordOffsets;
