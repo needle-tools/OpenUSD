@@ -122,7 +122,7 @@ private:
 /// introducing Usd as a dependency.
 ///
 class EsfAttributeQuery
-    : public EsfFixedSizePolymorphicHolder<EsfAttributeQueryInterface, 176>
+    : public EsfFixedSizePolymorphicHolder<EsfAttributeQueryInterface, sizeof(void*) == 4 ? 120 : 176>
 {
 public:
     using EsfFixedSizePolymorphicHolder::EsfFixedSizePolymorphicHolder;

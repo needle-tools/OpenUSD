@@ -57,7 +57,7 @@ private:
 /// introducing Usd as a dependency.
 ///
 class EsfRelationship
-    : public EsfFixedSizePolymorphicHolder<EsfRelationshipInterface, 48>
+    : public EsfFixedSizePolymorphicHolder<EsfRelationshipInterface, sizeof(void*) == 4 ? 32 : 48>
 {
 public:
     using EsfFixedSizePolymorphicHolder::EsfFixedSizePolymorphicHolder;

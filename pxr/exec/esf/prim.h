@@ -81,7 +81,7 @@ private:
 /// The size is specified as an integer literal to prevent introducing Usd as
 /// a dependency.
 ///
-class EsfPrim : public EsfFixedSizePolymorphicHolder<EsfPrimInterface, 48>
+class EsfPrim : public EsfFixedSizePolymorphicHolder<EsfPrimInterface, sizeof(void*) == 4 ? 32 : 48>
 {
 public:
     using EsfFixedSizePolymorphicHolder::EsfFixedSizePolymorphicHolder;

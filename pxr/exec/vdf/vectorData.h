@@ -10,9 +10,11 @@
 #include "pxr/pxr.h"
 
 #include "pxr/exec/vdf/api.h"
+#include "pxr/exec/vdf/boxedContainer.h"
 #include "pxr/exec/vdf/fixedSizePolymorphicHolder.h"
 #include "pxr/exec/vdf/mask.h"
 
+#include <algorithm>
 #include <iosfwd>
 #include <typeinfo>
 
@@ -33,10 +35,11 @@ protected:
     // a compilation error (unless it gets smaller in which case we would
     // have to realize that independently and adjust accordingly to maximize
     // storage).
-    static const size_t _SmallBufferSize = sizeof(size_t)*3 + sizeof(void *);
+    static constexpr size_t _SmallBufferSize = sizeof(size_t)*3 + sizeof(void *);
 
-    // The holder also needs space for the vtable pointer.
-    static const size_t _DataHolderSize = _SmallBufferSize + sizeof(void*);
+    // A boxed container can exceed the contiguous payload on 32-bit targets.
+    static const size_t _DataHolderSize =
+        std::max(_SmallBufferSize, sizeof(Vdf_BoxedContainer<double>)) + sizeof(void*);
 
     // The size a vector needs to be to enable sharing. Used in IsSharable().
     static constexpr size_t _VectorSharingSize = 5000;

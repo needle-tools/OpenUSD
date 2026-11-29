@@ -13,6 +13,7 @@
 #include "pxr/base/arch/pragmas.h"
 #include "pxr/base/tf/diagnosticLite.h"
 
+#include <algorithm>
 #include <utility>
 #include <type_traits>
 
@@ -38,7 +39,7 @@ class Vdf_FixedSizePolymorphicHolder
     static_assert(std::is_polymorphic<Base>::value, "");
 
     // The storage used to contain instances.
-    using _Storage = typename std::aligned_storage_t<BufferSize, sizeof(void *)>;
+    using _Storage = typename std::aligned_storage_t<BufferSize, std::max(alignof(void *), alignof(double))>;
 
 public:
 

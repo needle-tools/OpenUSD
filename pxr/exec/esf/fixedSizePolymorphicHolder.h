@@ -16,6 +16,7 @@
 #include "pxr/base/tf/diagnosticLite.h"
 #include "pxr/base/tf/tf.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <new>
 #include <type_traits>
@@ -77,7 +78,7 @@ template <class Base, size_t BufferSize = sizeof(Base)>
 class EsfFixedSizePolymorphicHolder
 {
     static_assert(std::is_base_of_v<EsfFixedSizePolymorphicBase, Base>);
-    constexpr static size_t _REQUIRED_ALIGNMENT = alignof(Base);
+    constexpr static size_t _REQUIRED_ALIGNMENT = std::max(alignof(Base), alignof(double));
 
 public:
     using This = EsfFixedSizePolymorphicHolder<Base, BufferSize>;
@@ -198,7 +199,7 @@ public:
         
         template <class Derived>
         constexpr static bool HAS_ALIGNMENT =
-            alignof(Derived) == _REQUIRED_ALIGNMENT;
+            _REQUIRED_ALIGNMENT % alignof(Derived) == 0;
 
         /// Verifies that a Derived instance has the same address as its Base.
         ///

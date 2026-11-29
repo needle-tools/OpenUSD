@@ -104,7 +104,7 @@ private:
 /// UsdStageConstRefPtr. The size is specified as an integer literal to prevent
 /// introducing Usd as a dependency.
 ///
-class EsfStage : public EsfFixedSizePolymorphicHolder<EsfStageInterface, 16>
+class EsfStage : public EsfFixedSizePolymorphicHolder<EsfStageInterface, 2 * sizeof(void*)>
 {
 public:
     using EsfFixedSizePolymorphicHolder::EsfFixedSizePolymorphicHolder;

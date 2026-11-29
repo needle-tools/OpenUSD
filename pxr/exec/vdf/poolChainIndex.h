@@ -62,12 +62,12 @@ private:
         // The invalid pool chain index is -1 so we increment the pool chain
         // index to ensure that the previous implementation's order, which put
         // invalid entries first, is maintained.
-        : _index(((static_cast<size_t>(poolChainIndex)+1) << 32ull) |
+        : _index(((static_cast<uint64_t>(poolChainIndex)+1) << 32ull) |
                  outputIndex)
     {}
 
 private:
-    size_t _index;
+    uint64_t _index;
 };
 
 

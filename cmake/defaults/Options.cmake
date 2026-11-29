@@ -23,7 +23,11 @@ option(PXR_BUILD_HD_EMSCRIPTEN "Build the Emscripten Hydra bridge" OFF)
 set(PXR_HD_EMSCRIPTEN_GLTF_PLUGIN_PREFIX "" CACHE PATH
     "Optional Adobe USD-Fileformat-plugins wasm install prefix to link into hdEmscripten.")
 option(PXR_BUILD_USD_VALIDATION "Build USD validation library and core USD validators" ON)
-option(PXR_BUILD_EXEC "Build the Exec libraries" ON)
+if(EMSCRIPTEN)
+    option(PXR_BUILD_EXEC "Build the Exec libraries" OFF)
+else()
+    option(PXR_BUILD_EXEC "Build the Exec libraries" ON)
+endif()
 option(PXR_BUILD_USDVIEW "Build usdview" ON)
 option(PXR_BUILD_ALEMBIC_PLUGIN "Build the Alembic plugin for USD" OFF)
 option(PXR_BUILD_DRACO_PLUGIN "Build the Draco plugin for USD" OFF)
@@ -292,12 +296,6 @@ if (${PXR_BUILD_PYTHON_DOCUMENTATION})
 endif()
 
 if (EMSCRIPTEN)
-    if (${PXR_BUILD_EXEC})
-        MESSAGE(STATUS "Setting PXR_BUILD_EXEC=OFF because it is not supported "
-                        "when targeting Wasm")
-        set(PXR_BUILD_EXEC "OFF")
-    endif()
-
     if (${BUILD_SHARED_LIBS})
         MESSAGE(STATUS 
             "Setting BUILD_SHARED_LIBS=OFF because shared libs are not "
