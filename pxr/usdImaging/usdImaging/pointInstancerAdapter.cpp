@@ -525,7 +525,7 @@ UsdImagingPointInstancerAdapter::TrackVariability(UsdPrim const& prim,
             return;
         }
 
-        UsdPrim protoPrim = _GetProtoUsdPrim(proto);
+        UsdPrim protoPrim = _GetPrim(_GetPrimPathFromInstancerChain(proto.paths));
         proto.adapter->TrackVariability(protoPrim, cachePath,
                                         &proto.variabilityBits);
         *timeVaryingBits |= proto.variabilityBits;
@@ -692,7 +692,7 @@ UsdImagingPointInstancerAdapter::UpdateForTime(UsdPrim const& prim,
                 return;
             }
 
-            UsdPrim protoPrim = _GetProtoUsdPrim(proto);
+            UsdPrim protoPrim = _GetPrim(_GetPrimPathFromInstancerChain(proto.paths));
             proto.adapter->UpdateForTime(
                 protoPrim, cachePath, time, requestedBits);
         }
@@ -1850,7 +1850,7 @@ UsdImagingPointInstancerAdapter::SamplePrimvar(
         // Delegate to prototype adapter and USD prim.
         const SdfPath instancerPath = cachePath.GetParentPath();
         _ProtoPrim const& proto = _GetProtoPrim(instancerPath, cachePath);
-        UsdPrim protoPrim = _GetProtoUsdPrim(proto);
+        UsdPrim protoPrim = _GetPrim(_GetPrimPathFromInstancerChain(proto.paths));
         return proto.adapter->SamplePrimvar(
             protoPrim, cachePath, key, time,
             maxNumSamples, sampleTimes, sampleValues, sampleIndices);
@@ -2128,7 +2128,7 @@ UsdImagingPointInstancerAdapter::Get(UsdPrim const& usdPrim,
         // Delegate to prototype adapter and USD prim.
         const SdfPath instancerPath = cachePath.GetParentPath();
         _ProtoPrim const& proto = _GetProtoPrim(instancerPath, cachePath);
-        UsdPrim protoPrim = _GetProtoUsdPrim(proto);
+        UsdPrim protoPrim = _GetPrim(_GetPrimPathFromInstancerChain(proto.paths));
         return proto.adapter->Get(protoPrim, cachePath, key, time, outIndices);
 
     } else  if (_InstancerData const* instrData =
