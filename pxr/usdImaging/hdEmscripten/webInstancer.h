@@ -22,7 +22,14 @@ public:
         }
     }
 
-    VtMatrix4dArray ComputeInstanceTransforms(SdfPath const &prototypeId)
+    struct Primvar {
+        size_t dimension;
+        std::vector<float> values;
+    };
+    using Primvars = std::map<TfToken, Primvar>;
+
+    VtMatrix4dArray ComputeInstanceTransforms(SdfPath const &prototypeId,
+                                              Primvars* primvars = nullptr)
     {
         if (!_visible) {
             return {};
@@ -44,6 +51,10 @@ public:
         _ApplyScales(instanceIndices, &transforms);
         _ApplyTransforms(instanceIndices, &transforms);
 
+        if (primvars) {
+            _GatherPrimvars(instanceIndices, primvars);
+        }
+
         if (GetParentId().IsEmpty()) {
             return transforms;
         }
@@ -56,8 +67,35 @@ public:
             return transforms;
         }
 
+        Primvars parentPrimvars;
         VtMatrix4dArray parentTransforms =
-            parent->ComputeInstanceTransforms(GetId());
+            parent->ComputeInstanceTransforms(GetId(), primvars ? &parentPrimvars : nullptr);
+        if (primvars) {
+            // Flatten attributes in the same parent-major order as transforms.
+            // A value from the nearest instancer wins over an enclosing one.
+            for (auto& entry : *primvars) {
+                auto& values = entry.second.values;
+                auto child = std::move(values);
+                values.clear();
+                values.reserve(child.size() * parentTransforms.size());
+                for (size_t i = 0; i < parentTransforms.size(); ++i) {
+                    values.insert(values.end(), child.begin(), child.end());
+                }
+            }
+            for (const auto& entry : parentPrimvars) {
+                const auto& parentValue = entry.second;
+                auto result = primvars->emplace(entry.first, Primvar{parentValue.dimension, {}});
+                if (!result.second) continue;
+                auto& values = result.first->second.values;
+                values.reserve(parentValue.values.size() * transforms.size());
+                for (size_t i = 0; i < parentTransforms.size(); ++i) {
+                    auto first = parentValue.values.begin() + i * parentValue.dimension;
+                    for (size_t j = 0; j < transforms.size(); ++j) {
+                        values.insert(values.end(), first, first + parentValue.dimension);
+                    }
+                }
+            }
+        }
         VtMatrix4dArray final(parentTransforms.size() * transforms.size());
         for (size_t i = 0; i < parentTransforms.size(); ++i) {
             for (size_t j = 0; j < transforms.size(); ++j) {
@@ -72,11 +110,49 @@ private:
     std::map<TfToken, VtValue> _primvarMap;
     bool _visible;
 
+    void _GatherPrimvars(const VtIntArray& indices, Primvars* result) const
+    {
+        const auto& builtin = GetBuiltinPrimvarNames();
+        for (const auto& entry : _primvarMap) {
+            if (std::find(builtin.begin(), builtin.end(), entry.first) != builtin.end()) continue;
+            const HdVtBufferSource buffer(entry.first, entry.second, 1, false);
+            const HdType type = buffer.GetTupleType().type;
+            if (type == HdTypeInvalid) continue;
+            const HdType component = HdGetComponentType(type);
+            const size_t dimension = HdGetComponentCount(type);
+            if (dimension > 4 || (component != HdTypeFloat &&
+                                  component != HdTypeInt32 && component != HdTypeBool)) continue;
+
+            const size_t count = buffer.GetNumElements();
+            const auto* floats = static_cast<const float*>(buffer.GetData());
+            const auto* ints = static_cast<const int32_t*>(buffer.GetData());
+            Primvar sample{dimension, {}};
+            sample.values.reserve(indices.size() * dimension);
+            for (int index : indices) {
+                if (index < 0 || static_cast<size_t>(index) >= count) break;
+                for (size_t c = 0; c < dimension; ++c) {
+                    const size_t offset = index * dimension + c;
+                    sample.values.push_back(component == HdTypeFloat ? floats[offset] : ints[offset]);
+                }
+            }
+            if (sample.values.size() == indices.size() * dimension) {
+                result->emplace(entry.first, std::move(sample));
+            }
+        }
+    }
+
     void _SyncPrimvars(HdSceneDelegate *delegate, HdDirtyBits dirtyBits)
     {
         SdfPath const& id = GetId();
         HdPrimvarDescriptorVector primvars =
             delegate->GetPrimvarDescriptors(id, HdInterpolationInstance);
+
+        for (auto it = _primvarMap.begin(); it != _primvarMap.end();) {
+            const auto present = std::find_if(primvars.begin(), primvars.end(),
+                [&](const HdPrimvarDescriptor& desc) { return desc.name == it->first; });
+            if (present == primvars.end()) it = _primvarMap.erase(it);
+            else ++it;
+        }
 
         for (HdPrimvarDescriptor const& primvar : primvars) {
             if (!HdChangeTracker::IsPrimvarDirty(dirtyBits, id, primvar.name)) {

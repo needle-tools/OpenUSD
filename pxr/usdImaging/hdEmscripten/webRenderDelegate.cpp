@@ -611,6 +611,7 @@ public:
                 delegate->GetRenderIndex(), GetInstancerId());
 
             std::vector<GfMatrix4f> transforms;
+            Emscripten_Instancer::Primvars primvars;
             if (!GetInstancerId().IsEmpty()) {
                 HdInstancer *instancer =
                     delegate->GetRenderIndex().GetInstancer(GetInstancerId());
@@ -618,7 +619,7 @@ public:
                     dynamic_cast<Emscripten_Instancer*>(instancer);
                 if (emscriptenInstancer) {
                     VtMatrix4dArray instanceTransforms =
-                        emscriptenInstancer->ComputeInstanceTransforms(id);
+                        emscriptenInstancer->ComputeInstanceTransforms(id, &primvars);
                     transforms.reserve(instanceTransforms.size());
                     for (GfMatrix4d const &instanceTransform : instanceTransforms) {
                         transforms.push_back(
@@ -627,14 +628,23 @@ public:
                 }
             }
 
-            _Publish([transforms = std::move(transforms), instanced](val& rPrim) {
+            _Publish([transforms = std::move(transforms), primvars = std::move(primvars), instanced](val& rPrim) {
+                val attributes = val::array();
+                for (const auto& entry : primvars) {
+                    const auto& sample = entry.second;
+                    val item = val::object();
+                    item.set("name", entry.first.GetString());
+                    item.set("dimension", sample.dimension);
+                    item.set("values", val(typed_memory_view(sample.values.size(), sample.values.data())));
+                    attributes.call<void>("push", item);
+                }
                 rPrim.call<void>(
                     "setInstanceTransforms",
                     val(typed_memory_view(
                         16 * transforms.size(),
                         reinterpret_cast<const float*>(transforms.data()))),
                     static_cast<int>(transforms.size()),
-                    instanced);
+                    instanced, attributes);
             });
         }
 
@@ -1819,53 +1829,33 @@ private:
         const std::string &ip = InterpolationStrings.at(interpolation);
         VtValue refinedValue =
             _GetRefinedPrimvarValue(value, interpolation, fvarIndices);
-        if (refinedValue.CanCast<VtFloatArray>()) {
-            VtFloatArray primvarData = refinedValue.Get<VtFloatArray>();
-            _Publish([name, ip, primvarData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 1, ip);
-            });
-            return true;
+        const HdTupleType tuple = HdGetValueTupleType(refinedValue);
+        switch (tuple.type) {
+        case HdTypeFloat:
+        case HdTypeFloatVec2:
+        case HdTypeFloatVec3:
+        case HdTypeFloatVec4:
+        case HdTypeInt32:
+        case HdTypeBool:
+            break;
+        default:
+            return false;
         }
-        if (refinedValue.CanCast<VtIntArray>()) {
-            VtIntArray primvarData = refinedValue.Get<VtIntArray>();
-            _Publish([name, ip, primvarData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(primvarData.size(), reinterpret_cast<const int32_t*>(primvarData.cdata()))), 1, ip);
-            });
-            return true;
-        }
-        if (refinedValue.CanCast<VtBoolArray>()) {
-            VtBoolArray primvarData = refinedValue.Get<VtBoolArray>();
-            VtIntArray intData(primvarData.size());
-            for (size_t i = 0; i < primvarData.size(); ++i) {
-                intData[i] = primvarData[i] ? 1 : 0;
-            }
-            _Publish([name, ip, intData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(intData.size(), reinterpret_cast<const int32_t*>(intData.cdata()))), 1, ip);
-            });
-            return true;
-        }
-        if (refinedValue.CanCast<VtVec2fArray>()) {
-            VtVec2fArray primvarData = refinedValue.Get<VtVec2fArray>();
-            _Publish([name, ip, primvarData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(2 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 2, ip);
-            });
-            return true;
-        }
-        if (refinedValue.CanCast<VtVec3fArray>()) {
-            VtVec3fArray primvarData = refinedValue.Get<VtVec3fArray>();
-            _Publish([name, ip, primvarData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(3 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 3, ip);
-            });
-            return true;
-        }
-        if (refinedValue.CanCast<VtVec4fArray>()) {
-            VtVec4fArray primvarData = refinedValue.Get<VtVec4fArray>();
-            _Publish([name, ip, primvarData](val& rPrim) {
-                rPrim.call<void>("updatePrimvar", name, val(typed_memory_view(4 * primvarData.size(), reinterpret_cast<const float*>(primvarData.cdata()))), 4, ip);
-            });
-            return true;
-        }
-        return false;
+
+        // A primvar can be a single tuple (e.g. an inherited color3f) or an
+        // array. Keep its value alive until the main thread copies the buffer.
+        _Publish([name, ip, refinedValue, tuple](val& rPrim) {
+            const HdVtBufferSource buffer(TfToken(name), refinedValue);
+            const size_t dimension = HdGetComponentCount(tuple.type);
+            const size_t count = buffer.GetNumElements() * dimension;
+            const void* data = buffer.GetData();
+            // HdVtBufferSource promotes booleans to int32 for buffer access.
+            const val values = tuple.type == HdTypeInt32 || tuple.type == HdTypeBool
+                ? val(typed_memory_view(count, static_cast<const int32_t*>(data)))
+                : val(typed_memory_view(count, static_cast<const float*>(data)));
+            rPrim.call<void>("updatePrimvar", name, values, dimension, ip);
+        });
+        return true;
     }
 
     void _SyncPrimvars(HdSceneDelegate *delegate,
@@ -2604,6 +2594,7 @@ public:
         const float horizontalApertureOffset = GetHorizontalApertureOffset();
         const float verticalApertureOffset = GetVerticalApertureOffset();
         const float focalLength = GetFocalLength();
+        const float exposureScale = GetLinearExposureScale();
         const float near = clippingRange.GetMin();
         const float far = clippingRange.GetMax();
 
@@ -2621,6 +2612,7 @@ public:
             state.set("horizontalApertureOffset", horizontalApertureOffset);
             state.set("verticalApertureOffset", verticalApertureOffset);
             state.set("focalLength", focalLength);
+            state.set("exposureScale", exposureScale);
             state.set("near", near);
             state.set("far", far);
             sPrim.call<void>("updateCameraState", state);

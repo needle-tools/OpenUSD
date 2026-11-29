@@ -6,7 +6,9 @@
 #include "pxr/usd/usd/notice.h"
 #include "pxr/usd/usd/colorSpaceAPI.h"
 #include "pxr/usd/usdShade/shader.h"
+#include "pxr/usd/usdGeom/hermiteCurves.h"
 #include "pxr/usd/usdGeom/nurbsCurves.h"
+#include "pxr/imaging/hd/basisCurvesTopology.h"
 #include "pxr/usd/usdGeom/nurbsPatch.h"
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/changeTracker.h"
@@ -140,6 +142,14 @@ public:
             _materials.erase(id);
         }
         return UsdImagingDelegate::GetMaterialResource(id);
+    }
+
+    HdBasisCurvesTopology GetBasisCurvesTopology(SdfPath const& id) override {
+        // The legacy Hermite adapter offers a straight control polygon as basis
+        // curves. Hermite animation guides have no renderable basis topology.
+        const auto prim = _stage->GetPrimAtPath(GetScenePrimPath(id, 0));
+        if (prim && prim.IsA<UsdGeomHermiteCurves>()) return HdBasisCurvesTopology();
+        return UsdImagingDelegate::GetBasisCurvesTopology(id);
     }
 
     VtValue Get(SdfPath const& id, TfToken const& key) override {
