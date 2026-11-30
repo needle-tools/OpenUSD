@@ -8,6 +8,7 @@
 #include "pxr/usd/usdShade/shader.h"
 #include "pxr/usd/usdGeom/hermiteCurves.h"
 #include "pxr/usd/usdGeom/nurbsCurves.h"
+#include "pxr/usd/usdGeom/pointBased.h"
 #include "pxr/imaging/hd/basisCurvesTopology.h"
 #include "pxr/usd/usdGeom/nurbsPatch.h"
 #include "pxr/imaging/hd/material.h"
@@ -73,6 +74,18 @@ public:
                 GetRenderIndex().HasRprim(entry.first)) {
                 tracker.MarkRprimDirty(entry.first,
                     HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyTopology);
+            }
+        }
+        // Points at successive keys can be identical while their velocities
+        // produce motion between keys. Request a fresh sample on every seek.
+        if (timeChanged) {
+            for (auto it = _velocityPoints.begin(); it != _velocityPoints.end();) {
+                if (!GetRenderIndex().HasRprim(*it)) {
+                    it = _velocityPoints.erase(it);
+                } else {
+                    tracker.MarkRprimDirty(*it, HdChangeTracker::DirtyPoints);
+                    ++it;
+                }
             }
         }
         _changedPaths.clear();
@@ -174,6 +187,24 @@ public:
 
     VtValue Get(SdfPath const& id, TfToken const& key) override {
         if (key == TfToken("needle:geometry")) return _Geometry(id);
+        if (key == HdTokens->points) {
+            const UsdGeomPointBased pointBased(_stage->GetPrimAtPath(GetScenePrimPath(id, 0)));
+            const bool hasVelocities = pointBased &&
+                pointBased.GetVelocitiesAttr().HasAuthoredValueOpinion();
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (hasVelocities) _velocityPoints.insert(id);
+                else _velocityPoints.erase(id);
+            }
+            if (hasVelocities) {
+                // The legacy delegate reads points as an attribute. USD samples
+                // motion from the preceding authored key at the stage's rate.
+                VtVec3fArray points;
+                const UsdTimeCode time = GetTime();
+                if (pointBased.ComputePointsAtTime(&points, time, time))
+                    return VtValue(std::move(points));
+            }
+        }
         return UsdImagingDelegate::Get(id, key);
     }
     VtValue GetIndexedPrimvar(SdfPath const& id, TfToken const& key,
@@ -246,7 +277,7 @@ private:
     std::mutex _mutex;
     std::map<SdfPath, bool> _materials;
     std::map<SdfPath, NurbsSource> _nurbs;
-    std::set<SdfPath> _changedPaths;
+    std::set<SdfPath> _velocityPoints, _changedPaths;
     std::atomic<bool> _materialsDirty{false}, _timeDirty{false};
 
     void _TrackMaterial(SdfPath const& id, UsdShadeShader const& shader) {
