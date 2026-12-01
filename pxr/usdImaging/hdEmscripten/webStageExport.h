@@ -30,6 +30,9 @@ using WebExportProgress = std::function<void(std::string const&, size_t, size_t)
 // callback to remove unavailable references from the exported layer copies.
 class WebUsdzPackage final : public UsdUtils_AssetLocalizationPackage {
 public:
+    explicit WebUsdzPackage(const std::unordered_map<std::string, std::string>& replacements)
+        : _replacements(replacements) {}
+
     bool Write(const std::string& path) override {
         _writer = SdfZipFileWriter::CreateNew(path);
         return UsdUtils_AssetLocalizationPackage::Write(path) && _writer.Save();
@@ -38,16 +41,22 @@ public:
 private:
     bool _WriteToPackage(const std::string& source, const std::string& destination) override {
         const auto resolved = ArGetResolver().Resolve(source);
-        return !resolved.empty() && !_writer.AddFile(resolved.GetPathString(), destination).empty();
+        if (resolved.empty()) return false;
+        const auto& path = resolved.GetPathString();
+        const auto replacement = _replacements.find(path);
+        const auto& file = replacement == _replacements.end() ? path : replacement->second;
+        return !_writer.AddFile(file, destination).empty();
     }
 
+    const std::unordered_map<std::string, std::string>& _replacements;
     SdfZipFileWriter _writer;
 };
 
 // Called on a pthread with the stage's resolver context bound. All USD work,
 // including dirty layer export and localization, stays off the browser thread.
 inline std::vector<std::string> WebExportStagePackage(UsdStageRefPtr const& stage,
-    std::string const& directory, WebExportProgress const& progress)
+    std::string const& directory, WebExportProgress const& progress,
+    bool hasExportUrlModifier)
 {
     namespace fs = std::filesystem;
     struct Mount { std::string directory, first; };
@@ -112,6 +121,9 @@ inline std::vector<std::string> WebExportStagePackage(UsdStageRefPtr const& stag
     std::vector<std::string> assets;
     auto& resolver = ArGetResolver();
     auto* httpResolver = dynamic_cast<HttpResolver*>(&ArGetUnderlyingResolver());
+    const auto rootUrl = httpResolver ? httpResolver->GetUrlForResolvedPath(root->GetRealPath()) : std::string();
+    const auto& stageUrl = rootUrl.empty() ? root->GetIdentifier() : rootUrl;
+    const std::string exportId = hasExportUrlModifier || HasAssetUrlModifier() ? directory : std::string();
     std::unordered_map<std::string, std::string> remoteTiles;
     const SdfAssetPath sourcePath(source);
     // HTTP Resolve is lazy. It maps a URL to a cache path before anything has
@@ -129,18 +141,32 @@ inline std::vector<std::string> WebExportStagePackage(UsdStageRefPtr const& stag
             return dependency;
         });
     if (!found) throw std::runtime_error("Cannot read the USD package root");
-    auto missing = HttpResolverFindMissingAssets(remoteTiles);
+    auto missing = HttpResolverFindMissingAssets(remoteTiles, stageUrl, exportId);
     const HttpResolverMissingAssetsScope missingAssets(missing);
+    std::unordered_map<std::string, std::string> replacements;
     size_t completed = 0;
     for (auto const& asset : assets) {
         auto const resolved = resolver.Resolve(asset);
-        if (!resolved.empty() && !resolver.OpenAsset(resolved))
-            missing.insert(resolved.GetPathString());
+        if (!resolved.empty()) {
+            const auto& path = resolved.GetPathString();
+            const auto url = httpResolver && !exportId.empty()
+                ? httpResolver->GetUrlForResolvedPath(path) : std::string();
+            if (!url.empty()) {
+                // Materialize the selected source inside this export. The
+                // stage's resolver cache retains its own source for this path.
+                const auto output = directory + "/asset-" + std::to_string(completed);
+                const auto file = httpResolver->FetchAndSaveAsset(url, output, stageUrl, exportId, path);
+                if (file.empty()) missing.insert(path);
+                else if (file != path) replacements.emplace(path, file.string());
+            } else if (!resolver.OpenAsset(resolved)) {
+                missing.insert(path);
+            }
+        }
         progress("dependencies", ++completed, assets.size());
     }
 
     std::set<std::string> omitted;
-    WebUsdzPackage package;
+    WebUsdzPackage package(replacements);
     package.SetUserProcessingFunc([&](const SdfLayerHandle& layer, const UsdUtilsDependencyInfo& dependency) {
         // Keep usable UDIM or clip templates. Their discovered members are
         // localized by OpenUSD, and absent tile numbers are never warnings.

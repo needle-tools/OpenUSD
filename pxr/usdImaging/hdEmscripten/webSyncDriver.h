@@ -314,10 +314,17 @@ public:
 
     bool ExportUsdzAsync(std::string const& directory, emscripten::val resolve,
                         emscripten::val reject, emscripten::val progress) {
+        return ExportUsdzWithOptionsAsync(directory, resolve, reject, progress, false);
+    }
+
+    bool ExportUsdzWithOptionsAsync(std::string const& directory, emscripten::val resolve,
+                         emscripten::val reject, emscripten::val progress,
+                         bool hasExportUrlModifier) {
         bool expected = false;
         if (!_stage || _drawPending.load() ||
             !_exportPending.compare_exchange_strong(expected, true)) return false;
-        std::thread([this, stage = _stage, directory, resolve, reject, progress]() mutable {
+        std::thread([this, stage = _stage, directory, resolve, reject, progress,
+                     hasExportUrlModifier]() mutable {
             std::string error, previous;
             std::vector<std::string> omitted;
             auto last = std::chrono::steady_clock::now();
@@ -331,7 +338,7 @@ public:
                     runInMainThread([progress, phase, completed, total]() mutable {
                         progress(emscripten::val(phase), double(completed), double(total));
                     });
-                });
+                }, hasExportUrlModifier);
             } catch (std::exception const& e) { error = e.what(); }
               catch (...) { error = "Unknown USD export failure"; }
             _exportPending.store(false);

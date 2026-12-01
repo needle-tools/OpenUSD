@@ -27,6 +27,7 @@ Module["ready"] = Promise.resolve(Module);
     const previousOnRuntimeInitialized = Module["onRuntimeInitialized"];
     Module["onRuntimeInitialized"] = function () {
         delete Module["HydraDriver"];
+        Module["SetAssetUrlModifierEnabled"](typeof Module["urlModifier"] === "function");
         previousOnRuntimeInitialized?.call(Module);
     };
 }

@@ -18,12 +18,14 @@ PXR_NAMESPACE_OPEN_SCOPE
 // cache paths or removes resolver files. Driver disposal explicitly releases
 // its scope; the destructor also handles construction failures.
 struct HttpResolverCacheScope {
-    explicit HttpResolverCacheScope(std::string rootPath) : root(std::move(rootPath)) {}
+    HttpResolverCacheScope(std::string rootPath, std::string source)
+        : root(std::move(rootPath)), stageUrl(std::move(source)) {}
     ~HttpResolverCacheScope();
     void Release();
     std::string ResolveUrl(const std::string& url);
     std::string GetUrl(const std::string& path) const;
     const std::string root;
+    const std::string stageUrl;
     mutable std::mutex mutex;
     bool released = false;
     std::unordered_map<std::string, std::string> directories;
@@ -57,7 +59,10 @@ private:
 };
 
 std::unordered_set<std::string> HttpResolverFindMissingAssets(
-    const std::unordered_map<std::string, std::string>& urlsByPath);
+    const std::unordered_map<std::string, std::string>& urlsByPath,
+    const std::string& stageUrl = {}, const std::string& exportId = {});
+void SetAssetUrlModifierEnabled(bool enabled);
+bool HasAssetUrlModifier();
 
 class HttpResolver : public ArDefaultResolver {
 public:
@@ -68,13 +73,16 @@ public:
     std::shared_ptr<ArAsset> _OpenAsset(const ArResolvedPath &resolvedPath) const override;
     ArResolvedPath _ResolveForNewAsset(const std::string &assetPath) const override;
     std::string GetUrlForResolvedPath(const std::string& resolvedPath) const;
-    std::filesystem::path FetchAndSaveAsset(const std::string& baseUrl, const std::string& filePath) const;
+    std::filesystem::path FetchAndSaveAsset(const std::string& url, const std::string& filePath,
+        const std::string& stageUrl = {}, const std::string& exportId = {},
+        const std::string& cachedPath = {}) const;
     void saveBinaryAssetContentToFile(const char* assetContent, size_t length, const std::string& filePath) const;
     ArResolverContext CreateScopedContext(const std::string& assetPath) const;
     bool _IsContextDependentPath(const std::string& path) const override;
 private:
-    std::shared_ptr<HttpResolverCacheScope> _NewScope() const;
+    std::shared_ptr<HttpResolverCacheScope> _NewScope(const std::string& stageUrl = {}) const;
     std::shared_ptr<HttpResolverCacheScope> _CurrentScope() const;
+    std::shared_ptr<HttpResolverCacheScope> _ScopeForPath(const std::string& path) const;
     bool verbose = false;
     mutable std::mutex _scopeMutex;
     mutable std::unordered_map<std::string, std::weak_ptr<HttpResolverCacheScope>> _scopes;

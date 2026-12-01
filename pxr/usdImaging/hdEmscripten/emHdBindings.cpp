@@ -153,10 +153,12 @@ EMSCRIPTEN_BINDINGS(test_usd_imaging_emscripten) {
     return new pxr::HdWebSyncDriver(delegate, stage);
   }), allow_raw_pointers(), return_value_policy::take_ownership(), async());
 
+  function("SetAssetUrlModifierEnabled", &pxr::SetAssetUrlModifierEnabled);
   class_<pxr::HdWebSyncDriver>("HydraDriver")
     .function("Draw", &pxr::HdWebSyncDriver::Draw, async())
     .function("DrawAsync", &pxr::HdWebSyncDriver::DrawAsync)
     .function("ExportUsdzAsync", &pxr::HdWebSyncDriver::ExportUsdzAsync)
+    .function("ExportUsdzAsync", &pxr::HdWebSyncDriver::ExportUsdzWithOptionsAsync)
     .function("StartDraw", &pxr::HdWebSyncDriver::StartDraw)
     .function("IsDrawPending", &pxr::HdWebSyncDriver::IsDrawPending)
     .function("ConsumeDrawError", &pxr::HdWebSyncDriver::ConsumeDrawError)

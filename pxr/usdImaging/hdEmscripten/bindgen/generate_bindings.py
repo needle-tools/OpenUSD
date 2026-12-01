@@ -452,7 +452,10 @@ def _function_expr(function: dict) -> tuple[str, bool]:
     })""", True
     if op == "openStage":
         return """emscripten::optional_override([](std::string const& path) {
-      pxr::UsdStageRefPtr stage = pxr::UsdStage::Open(path);
+      // Composition workers may call the module owner for an asset source.
+      pxr::UsdStageRefPtr stage = pxr::WebRunComposition(
+        [path]() { return pxr::UsdStage::Open(path); },
+        pxr::HasAssetUrlModifier());
       _StageRegistry().push_back(stage);
       return get_pointer(stage);
     })""", True

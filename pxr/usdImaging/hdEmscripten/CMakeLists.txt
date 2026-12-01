@@ -333,12 +333,13 @@ endif()
 set_target_properties(${BINDINGS_NAME}
     PROPERTIES
         SUFFIX ".js"
-        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/js/MemoryConfiguration.js;${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerRuntimeExports.js;${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerExternRuntimeExports.js;${HD_EMSCRIPTEN_EXTERN_EXPORTS};${HD_EMSCRIPTEN_RUNTIME_POST_JS}"
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/js/MemoryConfiguration.js;${CMAKE_CURRENT_SOURCE_DIR}/js/AssetUrlResolution.js;${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerRuntimeExports.js;${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerExternRuntimeExports.js;${HD_EMSCRIPTEN_EXTERN_EXPORTS};${HD_EMSCRIPTEN_RUNTIME_POST_JS}"
 )
 target_compile_options(${BINDINGS_NAME} PRIVATE "SHELL: -lembind -pthread")
 target_link_options(${BINDINGS_NAME} PRIVATE "SHELL: ${HD_EMSCRIPTEN_LINK_OPTIMIZATION} -s EXPORT_NAME='getUsdModule' \
     -s MODULARIZE=1 -lembind -s PTHREAD_POOL_SIZE=10 ${HD_EMSCRIPTEN_ASYNC_FLAGS} \
     -sIMPORTED_MEMORY=1 -sMAXIMUM_MEMORY=4GB --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/js/MemoryConfiguration.js  \
+    --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/js/AssetUrlResolution.js \
     --post-js ${CMAKE_CURRENT_SOURCE_DIR}/js/ViewerRuntimeExports.js \
     --post-js ${HD_EMSCRIPTEN_RUNTIME_POST_JS} \
     --extern-post-js ${HD_EMSCRIPTEN_EXTERN_EXPORTS}")

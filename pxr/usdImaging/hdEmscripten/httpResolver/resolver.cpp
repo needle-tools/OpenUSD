@@ -19,30 +19,46 @@ AR_DEFINE_RESOLVER(HttpResolver, ArDefaultResolver);
 HttpResolver::HttpResolver() : ArDefaultResolver() {}
 HttpResolver::~HttpResolver() {}
 
+enum class AssetSource : std::uint32_t { Replacement, Cached, Original };
+
 struct AssetData {
     std::uintptr_t ptrToContent;
     size_t length;
+    AssetSource source;
 };
 
+static std::atomic<bool> assetUrlModifierEnabled{false};
+void SetAssetUrlModifierEnabled(bool enabled) { assetUrlModifierEnabled.store(enabled); }
+bool HasAssetUrlModifier() { return assetUrlModifierEnabled.load(); }
+
 EM_ASYNC_JS(void, check_asset_availability,
-    (const char* const* urls, size_t count, uint8_t* results), {
+    (const char* const* urls, size_t count, uint8_t* results,
+     bool useModifier, const char* stage, const char* job), {
     const pointers = typeof GROWABLE_HEAP_U32 === 'function' ? GROWABLE_HEAP_U32() : HEAPU32;
     const routes = Array.from({length: count}, (_, i) => UTF8ToString(pointers[(urls >>> 2) + i]));
+    const exportId = UTF8ToString(job);
+    const context = {operation: exportId ? 'export' : 'load', stageUrl: UTF8ToString(stage),
+                     exportId, method: 'HEAD'};
     let next = 0;
     await Promise.all(Array.from({length: Math.min(12, count)}, async () => {
         while (next < routes.length) {
             const index = next++;
             let result = 0;
             try {
-                let response = await fetch(routes[index], {
-                    method: 'HEAD', headers: {Accept: 'application/x-usd-udim-probe'},
-                });
-                if (response.status === 405 || response.status === 501) {
-                    response = await fetch(routes[index], {headers: {Range: 'bytes=0-0'}});
-                    void response.body?.cancel().catch(() => {});
+                const source = useModifier ? await Module['resolveAssetRequest'](routes[index], context) : undefined;
+                if (source instanceof ArrayBuffer) result = source.byteLength ? 1 : 2;
+                else {
+                    const url = source || routes[index];
+                    let response = await fetch(url, {
+                        method: 'HEAD', headers: {Accept: 'application/x-usd-udim-probe'},
+                    });
+                    if (response.status === 405 || response.status === 501) {
+                        response = await fetch(url, {headers: {Range: 'bytes=0-0'}});
+                        void response.body?.cancel().catch(() => {});
+                    }
+                    if (response.ok) result = 1;
+                    else if (response.status === 404 || response.status === 410) result = 2;
                 }
-                if (response.ok) result = 1;
-                else if (response.status === 404 || response.status === 410) result = 2;
             } catch (_) {}
             const heap = typeof GROWABLE_HEAP_U8 === 'function' ? GROWABLE_HEAP_U8() : HEAPU8;
             heap[(results >>> 0) + index] = result;
@@ -51,14 +67,16 @@ EM_ASYNC_JS(void, check_asset_availability,
 });
 
 std::unordered_set<std::string> HttpResolverFindMissingAssets(
-    const std::unordered_map<std::string, std::string>& urlsByPath)
+    const std::unordered_map<std::string, std::string>& urlsByPath,
+    const std::string& stageUrl, const std::string& exportId)
 {
     if (urlsByPath.empty()) return {};
     std::vector<const char*> urls;
     urls.reserve(urlsByPath.size());
     for (const auto& entry : urlsByPath) urls.push_back(entry.second.c_str());
     std::vector<uint8_t> status(urls.size());
-    check_asset_availability(urls.data(), urls.size(), status.data());
+    check_asset_availability(urls.data(), urls.size(), status.data(),
+        HasAssetUrlModifier() || !exportId.empty(), stageUrl.c_str(), exportId.c_str());
     std::unordered_set<std::string> missing;
     size_t index = 0;
     for (const auto& entry : urlsByPath) {
@@ -74,7 +92,8 @@ std::unordered_set<std::string> HttpResolverFindMissingAssets(
     return missing;
 }
 
-EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
+EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr, bool useModifier,
+     const char* stage, const char* job, bool hasCachedFile), {
     const routeString = UTF8ToString(route);
     const heap32 = () => typeof GROWABLE_HEAP_I32 === 'function' ? GROWABLE_HEAP_I32() : HEAP32;
     const heap8 = () => typeof GROWABLE_HEAP_U8 === 'function' ? GROWABLE_HEAP_U8() : HEAPU8;
@@ -107,17 +126,36 @@ EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
     };
 
     try {
+        const exportId = job ? UTF8ToString(job) : '';
+        const source = useModifier ? await Module['resolveAssetRequest'](routeString, {
+            operation: exportId ? 'export' : 'load',
+            stageUrl: UTF8ToString(stage),
+            exportId,
+            method: 'GET',
+        }) : undefined;
+        const url = typeof source === 'string' && source ? source : routeString;
+        if (!(source instanceof ArrayBuffer) && url === routeString) {
+            // Only bytes fetched from the original URL belong to its cache.
+            heap32()[(dataPtr >>> 2) + 2] = hasCachedFile ? 1 : 2;
+            if (hasCachedFile) return;
+        }
         emitProgress({ state: 'start', loaded: 0, total: 0 });
+        if (source instanceof ArrayBuffer) {
+            const bytes = new Uint8Array(source);
+            writeBytes(bytes);
+            emitProgress({ state: 'done', loaded: bytes.byteLength, total: bytes.byteLength });
+            return;
+        }
         const filesystemCandidates = [];
         try {
             const base = globalThis?.location?.href || 'http://localhost/';
-            const resolvedUrl = new URL(routeString, base);
+            const resolvedUrl = new URL(url, base);
             if (!globalThis?.location?.origin || resolvedUrl.origin === globalThis.location.origin) {
                 filesystemCandidates.push(decodeURIComponent(resolvedUrl.pathname));
             }
         }
         catch (_) {}
-        filesystemCandidates.push(routeString);
+        filesystemCandidates.push(url);
         for (const candidate of [...new Set(filesystemCandidates)]) {
             let bytes;
             try {
@@ -132,7 +170,7 @@ EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
             return;
         }
 
-        const response = await fetch(routeString);
+        const response = await fetch(url);
         if (!response.ok) {
             throw new Error('Fetch failed: ' + response.status + ' ' + response.statusText);
         }
@@ -172,23 +210,21 @@ EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
     }
 });
 
-EM_JS(void, addToLoadedFiles, (const char* path), {
-    if (typeof self !== 'undefined') {
-        // Safe to use self here
-        if (typeof self.loadedFiles === 'undefined') {
-            self.loadedFiles = [];
-        }
-    } else {
-    // Handle case where neither window nor self are available
-        console.log('Neither window nor self is defined');
-    }
-    self.loadedFiles.push(UTF8ToString(path));
-});
-
 std::filesystem::path HttpResolver::FetchAndSaveAsset(const std::string& route,
-                                                   const std::string& filePath) const {
+        const std::string& filePath, const std::string& stageUrl,
+        const std::string& exportId, const std::string& cachedPath) const {
     try {
-        std::filesystem::path dirPath = std::filesystem::path(filePath).parent_path();
+        AssetData data{};
+        fetch_asset(route.c_str(), &data, HasAssetUrlModifier() || !exportId.empty(),
+            stageUrl.c_str(), exportId.c_str(),
+            !cachedPath.empty() && std::filesystem::is_regular_file(cachedPath));
+        if (data.source == AssetSource::Cached) return cachedPath;
+        std::unique_ptr<void, decltype(&std::free)> bytes(
+            reinterpret_cast<void*>(data.ptrToContent), std::free);
+        if (!bytes || !data.length) return {};
+        const auto& destination = data.source == AssetSource::Original && !cachedPath.empty()
+            ? cachedPath : filePath;
+        std::filesystem::path dirPath = std::filesystem::path(destination).parent_path();
 
         // Attempt to create the directory (and any necessary parent directories)
         if (std::filesystem::create_directories(dirPath)) {
@@ -201,17 +237,8 @@ std::filesystem::path HttpResolver::FetchAndSaveAsset(const std::string& route,
             }
         }
 
-        AssetData* data = new AssetData();
-        fetch_asset(route.c_str(), data);
-        if (data->ptrToContent == 0 || data->length == 0) {
-            delete data;
-            return std::filesystem::path();
-        }
-        char *assetContentCString = reinterpret_cast<char *>(data->ptrToContent);
-        saveBinaryAssetContentToFile(assetContentCString, data->length, filePath);
-
-        free(reinterpret_cast<void*>(data->ptrToContent));
-        delete data;
+        saveBinaryAssetContentToFile(static_cast<const char*>(bytes.get()), data.length, destination);
+        return destination;
 
     }
     catch (const std::exception& e){
@@ -219,8 +246,6 @@ std::filesystem::path HttpResolver::FetchAndSaveAsset(const std::string& route,
         return std::filesystem::path();
     }
 
-    addToLoadedFiles(filePath.c_str());
-    return filePath;
 }
 
 void HttpResolver::saveBinaryAssetContentToFile(const char* assetContent, size_t length, const std::string& filePath) const {
@@ -457,11 +482,11 @@ std::string HttpResolverCacheScope::GetUrl(const std::string& path) const {
     return {};
 }
 
-std::shared_ptr<HttpResolverCacheScope> HttpResolver::_NewScope() const {
+std::shared_ptr<HttpResolverCacheScope> HttpResolver::_NewScope(const std::string& stageUrl) const {
     static std::atomic<uint64_t> nextId{0};
     const auto root = std::filesystem::temp_directory_path() /
         "hdEmscripten-http" / std::to_string(++nextId);
-    auto scope = std::make_shared<HttpResolverCacheScope>(root.generic_string());
+    auto scope = std::make_shared<HttpResolverCacheScope>(root.generic_string(), stageUrl);
     std::lock_guard<std::mutex> lock(_scopeMutex);
     for (auto it = _scopes.begin(); it != _scopes.end();) {
         if (it->second.expired()) it = _scopes.erase(it);
@@ -472,7 +497,7 @@ std::shared_ptr<HttpResolverCacheScope> HttpResolver::_NewScope() const {
 }
 
 ArResolverContext HttpResolver::CreateScopedContext(const std::string& assetPath) const {
-    return ArResolverContext(HttpResolverContext{_NewScope()},
+    return ArResolverContext(HttpResolverContext{_NewScope(assetPath)},
         ArDefaultResolver::_CreateDefaultContextForAsset(assetPath));
 }
 
@@ -521,25 +546,25 @@ ArResolvedPath HttpResolver::_Resolve(const std::string& assetPath) const {
     return ArDefaultResolver::_Resolve(assetPath);
 }
 
-std::string HttpResolver::GetUrlForResolvedPath(const std::string& path) const {
-    std::shared_ptr<HttpResolverCacheScope> scope;
-    {
-        std::lock_guard<std::mutex> lock(_scopeMutex);
-        for (const auto& entry : _scopes) {
-            if (isPathInside(path, entry.first)) {
-                scope = entry.second.lock();
-                break;
-            }
-        }
+std::shared_ptr<HttpResolverCacheScope> HttpResolver::_ScopeForPath(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(_scopeMutex);
+    for (const auto& entry : _scopes) {
+        if (isPathInside(path, entry.first)) return entry.second.lock();
     }
+    return {};
+}
+
+std::string HttpResolver::GetUrlForResolvedPath(const std::string& path) const {
+    const auto scope = _ScopeForPath(path);
     return scope ? scope->GetUrl(path) : std::string();
 }
 
 std::shared_ptr<ArAsset> HttpResolver::_OpenAsset(const ArResolvedPath& resolvedPath) const {
     const std::string path = resolvedPath.GetPathString();
     if (!std::filesystem::exists(path)) {
-        const std::string route = GetUrlForResolvedPath(path);
-        if (!route.empty() && FetchAndSaveAsset(route, path).empty()) {
+        const auto scope = _ScopeForPath(path);
+        const std::string route = scope ? scope->GetUrl(path) : std::string();
+        if (!route.empty() && FetchAndSaveAsset(route, path, scope->stageUrl).empty()) {
             return nullptr;
         }
     }
