@@ -319,10 +319,11 @@ public:
             !_exportPending.compare_exchange_strong(expected, true)) return false;
         std::thread([this, stage = _stage, directory, resolve, reject, progress]() mutable {
             std::string error, previous;
+            std::vector<std::string> omitted;
             auto last = std::chrono::steady_clock::now();
             try {
                 ArResolverContextBinder binder(stage->GetPathResolverContext());
-                WebExportStagePackage(stage, directory, [&](std::string const& phase, size_t completed, size_t total) {
+                omitted = WebExportStagePackage(stage, directory, [&](std::string const& phase, size_t completed, size_t total) {
                     auto now = std::chrono::steady_clock::now();
                     if (phase == previous && completed != total &&
                         std::chrono::duration<double, std::milli>(now - last).count() < 50) return;
@@ -334,8 +335,8 @@ public:
             } catch (std::exception const& e) { error = e.what(); }
               catch (...) { error = "Unknown USD export failure"; }
             _exportPending.store(false);
-            runInMainThread([resolve, reject, error]() mutable {
-                if (error.empty()) resolve(emscripten::val::undefined());
+            runInMainThread([resolve, reject, error, omitted = std::move(omitted)]() mutable {
+                if (error.empty()) resolve(emscripten::val::array(omitted));
                 else reject(emscripten::val(error));
             });
         }).detach();

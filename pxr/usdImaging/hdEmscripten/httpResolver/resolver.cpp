@@ -7,6 +7,7 @@
 #include <vector>
 #include <atomic>
 #include <cstdint>
+#include <stdexcept>
 
 // IMPORT LOCAL LIBRARIES
 #include "resolver.h"
@@ -22,6 +23,56 @@ struct AssetData {
     std::uintptr_t ptrToContent;
     size_t length;
 };
+
+EM_ASYNC_JS(void, check_asset_availability,
+    (const char* const* urls, size_t count, uint8_t* results), {
+    const pointers = typeof GROWABLE_HEAP_U32 === 'function' ? GROWABLE_HEAP_U32() : HEAPU32;
+    const routes = Array.from({length: count}, (_, i) => UTF8ToString(pointers[(urls >>> 2) + i]));
+    let next = 0;
+    await Promise.all(Array.from({length: Math.min(12, count)}, async () => {
+        while (next < routes.length) {
+            const index = next++;
+            let result = 0;
+            try {
+                let response = await fetch(routes[index], {
+                    method: 'HEAD', headers: {Accept: 'application/x-usd-udim-probe'},
+                });
+                if (response.status === 405 || response.status === 501) {
+                    response = await fetch(routes[index], {headers: {Range: 'bytes=0-0'}});
+                    void response.body?.cancel().catch(() => {});
+                }
+                if (response.ok) result = 1;
+                else if (response.status === 404 || response.status === 410) result = 2;
+            } catch (_) {}
+            const heap = typeof GROWABLE_HEAP_U8 === 'function' ? GROWABLE_HEAP_U8() : HEAPU8;
+            heap[(results >>> 0) + index] = result;
+        }
+    }));
+});
+
+std::unordered_set<std::string> HttpResolverFindMissingAssets(
+    const std::unordered_map<std::string, std::string>& urlsByPath)
+{
+    if (urlsByPath.empty()) return {};
+    std::vector<const char*> urls;
+    urls.reserve(urlsByPath.size());
+    for (const auto& entry : urlsByPath) urls.push_back(entry.second.c_str());
+    std::vector<uint8_t> status(urls.size());
+    check_asset_availability(urls.data(), urls.size(), status.data());
+    std::unordered_set<std::string> missing;
+    size_t index = 0;
+    for (const auto& entry : urlsByPath) {
+        switch (status[index++]) {
+        case 0:
+            throw std::runtime_error("Could not check texture tile " +
+                std::filesystem::path(entry.first).filename().string());
+        case 2:
+            missing.insert(entry.first);
+            break;
+        }
+    }
+    return missing;
+}
 
 EM_ASYNC_JS(void, fetch_asset, (const char* route, void* dataPtr), {
     const routeString = UTF8ToString(route);
@@ -457,11 +508,13 @@ ArResolvedPath HttpResolver::_Resolve(const std::string& assetPath) const {
             const auto blob = url.find("/blob");
             if (blob != std::string::npos) url.erase(blob, 5);
         }
-        return ArResolvedPath(_CurrentScope()->ResolveUrl(url));
+        const auto path = _CurrentScope()->ResolveUrl(url);
+        return HttpResolverMissingAssetsScope::Contains(path) ? ArResolvedPath() : ArResolvedPath(path);
     }
     // Anchored paths carry their scope, even without a context bound on this
     // thread (e.g. asynchronous texture requests). Never use another stage's
     // most recently opened URL as their base.
+    if (HttpResolverMissingAssetsScope::Contains(assetPath)) return {};
     if (!GetUrlForResolvedPath(assetPath).empty()) {
         return ArResolvedPath(assetPath);
     }

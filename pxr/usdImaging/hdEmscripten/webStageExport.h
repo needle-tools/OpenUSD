@@ -3,16 +3,21 @@
 
 #include "pxr/base/tf/stringUtils.h"
 #include "pxr/usd/sdf/assetPath.h"
+#include "pxr/usd/sdf/fileFormat.h"
+#include "pxr/usd/sdf/layerUtils.h"
 #include "pxr/usd/ar/packageUtils.h"
 #include "pxr/usd/ar/resolver.h"
 #include "pxr/usd/sdf/zipFile.h"
 #include "pxr/usd/usd/stage.h"
+#include "pxr/usd/usdShade/udimUtils.h"
+#include "pxr/usd/usdUtils/assetLocalizationPackage.h"
 #include "pxr/usd/usdUtils/dependencies.h"
-#include "pxr/usd/usdUtils/usdzPackage.h"
+#include "httpResolver/resolver.h"
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,9 +26,27 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 using WebExportProgress = std::function<void(std::string const&, size_t, size_t)>;
 
+// Reuse OpenUSD's localization and aligned ZIP writer, with a processing
+// callback to remove unavailable references from the exported layer copies.
+class WebUsdzPackage final : public UsdUtils_AssetLocalizationPackage {
+public:
+    bool Write(const std::string& path) override {
+        _writer = SdfZipFileWriter::CreateNew(path);
+        return UsdUtils_AssetLocalizationPackage::Write(path) && _writer.Save();
+    }
+
+private:
+    bool _WriteToPackage(const std::string& source, const std::string& destination) override {
+        const auto resolved = ArGetResolver().Resolve(source);
+        return !resolved.empty() && !_writer.AddFile(resolved.GetPathString(), destination).empty();
+    }
+
+    SdfZipFileWriter _writer;
+};
+
 // Called on a pthread with the stage's resolver context bound. All USD work,
 // including dirty layer export and localization, stays off the browser thread.
-inline void WebExportStagePackage(UsdStageRefPtr const& stage,
+inline std::vector<std::string> WebExportStagePackage(UsdStageRefPtr const& stage,
     std::string const& directory, WebExportProgress const& progress)
 {
     namespace fs = std::filesystem;
@@ -86,21 +109,57 @@ inline void WebExportStagePackage(UsdStageRefPtr const& stage,
     }
 
     progress("dependencies", 0, 0);
-    std::vector<SdfLayerRefPtr> layers;
-    std::vector<std::string> assets, unresolved;
-    if (!UsdUtilsComputeAllDependencies(SdfAssetPath(source), &layers, &assets, &unresolved)
-        || !unresolved.empty()) throw std::runtime_error("Cannot package USD with unresolved dependencies");
+    std::vector<std::string> assets;
     auto& resolver = ArGetResolver();
+    auto* httpResolver = dynamic_cast<HttpResolver*>(&ArGetUnderlyingResolver());
+    std::unordered_map<std::string, std::string> remoteTiles;
+    const SdfAssetPath sourcePath(source);
+    // HTTP Resolve is lazy. It maps a URL to a cache path before anything has
+    // checked whether that file exists, so the first pass finds tile candidates.
+    const bool found = UsdUtilsComputeAllDependencies(sourcePath, nullptr, &assets, nullptr,
+        [&](const SdfLayerHandle& layer, const UsdUtilsDependencyInfo& dependency) {
+            if (httpResolver && UsdShadeUdimUtils::IsUdimIdentifier(dependency.GetAssetPath())) {
+                for (const auto& tile : dependency.GetDependencies()) {
+                    const auto path = resolver.Resolve(SdfComputeAssetPathRelativeToLayer(layer, tile));
+                    if (path.empty() || fs::exists(path.GetPathString())) continue;
+                    auto url = httpResolver->GetUrlForResolvedPath(path.GetPathString());
+                    if (!url.empty()) remoteTiles.try_emplace(path.GetPathString(), std::move(url));
+                }
+            }
+            return dependency;
+        });
+    if (!found) throw std::runtime_error("Cannot read the USD package root");
+    auto missing = HttpResolverFindMissingAssets(remoteTiles);
+    const HttpResolverMissingAssetsScope missingAssets(missing);
     size_t completed = 0;
     for (auto const& asset : assets) {
         auto const resolved = resolver.Resolve(asset);
-        if (resolved.empty() || !resolver.OpenAsset(resolved))
-            throw std::runtime_error("Cannot read package dependency: " + asset);
+        if (!resolved.empty() && !resolver.OpenAsset(resolved))
+            missing.insert(resolved.GetPathString());
         progress("dependencies", ++completed, assets.size());
     }
+
+    std::set<std::string> omitted;
+    WebUsdzPackage package;
+    package.SetUserProcessingFunc([&](const SdfLayerHandle& layer, const UsdUtilsDependencyInfo& dependency) {
+        // Keep usable UDIM or clip templates. Their discovered members are
+        // localized by OpenUSD, and absent tile numbers are never warnings.
+        const auto& path = dependency.GetAssetPath();
+        if (path.empty() || !dependency.GetDependencies().empty() ||
+            ArIsPackageRelativePath(layer->GetRealPath()) || layer->GetFileFormat()->IsPackage()) return dependency;
+
+        const auto anchored = SdfComputeAssetPathRelativeToLayer(layer, path);
+        const auto identifier = SdfLayer::SplitIdentifier(anchored).first;
+        const auto resolved = resolver.Resolve(identifier);
+        if (!resolved.empty() && (!UsdStage::IsSupportedFile(anchored) || SdfLayer::FindOrOpen(anchored)))
+            return dependency;
+        omitted.insert(path);
+        return UsdUtilsDependencyInfo();
+    });
     progress("packaging", 0, 0);
-    if (!UsdUtilsCreateNewUsdzPackage(SdfAssetPath(source), directory + "/stage.usdz"))
+    if (!package.Build(sourcePath, std::string()) || !package.Write(directory + "/stage.usdz"))
         throw std::runtime_error("Could not package USD and its dependencies");
+    return {omitted.begin(), omitted.end()};
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE
