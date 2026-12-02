@@ -1,16 +1,42 @@
 // Point and curve resources use their own topology, not mesh triangulation.
 // Included inside the hdEmscripten implementation namespace after JS helpers.
-static val _StrokeValueToJs(VtValue const& value) {
+template <class Scalar>
+static val _CopyStrokeArray(Scalar const* values, size_t count) {
+    // The delegate retains stroke data beyond Sync for helpers and export.
+    return val(typed_memory_view(count, values)).call<val>("slice");
+}
+
+static val _StrokeValueToJs(VtValue const& value, bool packed = false) {
     if (value.IsHolding<VtDictionary>()) {
         val result = val::object();
-        for (auto const& entry : value.UncheckedGet<VtDictionary>()) result.set(entry.first, _StrokeValueToJs(entry.second));
+        for (auto const& entry : value.UncheckedGet<VtDictionary>()) {
+            const bool packedArray = entry.first == "points" || entry.first == "values" ||
+                                     entry.first == "counts" || entry.first == "indices";
+            result.set(entry.first, _StrokeValueToJs(entry.second, packedArray));
+        }
         return result;
     }
+#define STROKE_SCALAR_ARRAY(T) \
+    if (packed && value.IsHolding<VtArray<T>>()) { \
+        auto const& values = value.UncheckedGet<VtArray<T>>(); \
+        return _CopyStrokeArray(values.cdata(), values.size()); \
+    }
+    STROKE_SCALAR_ARRAY(int)
+    STROKE_SCALAR_ARRAY(float)
+    STROKE_SCALAR_ARRAY(double)
+#undef STROKE_SCALAR_ARRAY
+
 #define STROKE_VECTOR_ARRAY(T) \
     if (value.IsHolding<T>()) return _GfVecToJsVal(value.UncheckedGet<T>()); \
     if (value.IsHolding<VtArray<T>>()) { \
-        val result = val::array(); \
         auto const& values = value.UncheckedGet<VtArray<T>>(); \
+        if (packed) { \
+            using Scalar = T::ScalarType; \
+            static_assert(sizeof(T) == T::dimension * sizeof(Scalar)); \
+            return _CopyStrokeArray(reinterpret_cast<Scalar const*>(values.cdata()), \
+                                    values.size() * T::dimension); \
+        } \
+        val result = val::array(); \
         for (size_t i = 0; i < values.size(); ++i) result.set(i, _GfVecToJsVal(values[i])); \
         return result; \
     }
