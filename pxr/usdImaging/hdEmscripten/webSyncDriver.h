@@ -41,6 +41,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -218,6 +219,15 @@ public:
         _HdEmscriptenSyncTimer timer("HdWebSyncDriver::Draw");
         if (!_stage || !_delegate || !_geometryPass) {
             return;
+        }
+        std::optional<UsdTimeCode> requestedTime;
+        {
+            std::lock_guard<std::mutex> lock(_timeMutex);
+            requestedTime = _requestedTime;
+        }
+        if (requestedTime && *requestedTime != _delegate->GetTime()) {
+            _HdEmscriptenSyncTimer timeTimer("UsdImagingDelegate::SetTime");
+            _delegate->SetTime(*requestedTime);
         }
         {
             _HdEmscriptenSyncTimer updatesTimer(
@@ -490,14 +500,18 @@ public:
         if (!_delegate) {
             return;
         }
-        _delegate->SetTime(time);
+        // Resolving an unopened value clip can suspend. Apply the requested
+        // time in Draw, which can run on a worker or through the async binding.
+        std::lock_guard<std::mutex> lock(_timeMutex);
+        _requestedTime = UsdTimeCode(time);
     }
 
     double GetTime() {
-        if (!_delegate) {
-            return 0.0;
+        std::lock_guard<std::mutex> lock(_timeMutex);
+        if (_requestedTime) {
+            return _requestedTime->GetValue();
         }
-        return _delegate->GetTime().GetValue();
+        return _delegate ? _delegate->GetTime().GetValue() : 0.0;
     }
 
     /// Marks an rprim in the RenderIndex as dirty with the given dirty flags.
@@ -587,6 +601,8 @@ private:
     float _complexity;
     std::atomic<bool> _drawPending{false};
     std::atomic<bool> _exportPending{false};
+    std::mutex _timeMutex;
+    std::optional<UsdTimeCode> _requestedTime;
     std::mutex _drawErrorMutex;
     std::string _drawError;
 
